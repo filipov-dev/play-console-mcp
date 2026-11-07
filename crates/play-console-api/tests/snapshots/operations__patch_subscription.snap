@@ -1,0 +1,510 @@
+---
+source: crates/play-console-api/tests/operations.rs
+expression: "snapshot_view(op(\"patch_subscription\"))"
+---
+{
+  "access": "destructive",
+  "api": "androidpublisher",
+  "body": "Json",
+  "description": "Destructive: changes an existing product or offer, including the prices that buyers and subscribers pay.",
+  "in_edit": false,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "allowMissing": {
+        "description": "Optional. If set to true, and the subscription with the given package_name and product_id doesn't exist, the subscription will be created. If a new subscription is created, update_mask is ignored.",
+        "type": "boolean"
+      },
+      "body": {
+        "description": "Request body: `Subscription` object. A single subscription for an app.",
+        "properties": {
+          "basePlans": {
+            "description": "The set of base plans for this subscription. Represents the prices and duration of the subscription if no other offers apply.",
+            "items": {
+              "description": "A single base plan for a subscription.",
+              "properties": {
+                "autoRenewingBasePlanType": {
+                  "description": "Set when the base plan automatically renews at a regular interval.",
+                  "properties": {
+                    "accountHoldDuration": {
+                      "description": "Custom account hold period of the subscription, specified in ISO 8601 format.",
+                      "type": "string"
+                    },
+                    "billingPeriodDuration": {
+                      "description": "Required. Immutable.",
+                      "type": "string"
+                    },
+                    "gracePeriodDuration": {
+                      "description": "Grace period of the subscription, specified in ISO 8601 format.",
+                      "type": "string"
+                    },
+                    "legacyCompatible": {
+                      "description": "Whether the renewing base plan is backward compatible.",
+                      "type": "boolean"
+                    },
+                    "legacyCompatibleSubscriptionOfferId": {
+                      "description": "Subscription offer id which is legacy compatible.",
+                      "type": "string"
+                    },
+                    "prorationMode": {
+                      "description": "The proration mode for the base plan determines what happens when a user switches to this plan from another base plan.",
+                      "enum": [
+                        "SUBSCRIPTION_PRORATION_MODE_UNSPECIFIED",
+                        "SUBSCRIPTION_PRORATION_MODE_CHARGE_ON_NEXT_BILLING_DATE",
+                        "SUBSCRIPTION_PRORATION_MODE_CHARGE_FULL_PRICE_IMMEDIATELY"
+                      ],
+                      "type": "string"
+                    },
+                    "resubscribeState": {
+                      "description": "Whether users should be able to resubscribe to this base plan in Google Play surfaces.",
+                      "enum": [
+                        "RESUBSCRIBE_STATE_UNSPECIFIED",
+                        "RESUBSCRIBE_STATE_ACTIVE",
+                        "RESUBSCRIBE_STATE_INACTIVE"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "basePlanId": {
+                  "description": "Required. Immutable.",
+                  "type": "string"
+                },
+                "installmentsBasePlanType": {
+                  "description": "Set for installments base plans where a user is committed to a specified number of payments.",
+                  "properties": {
+                    "accountHoldDuration": {
+                      "description": "Custom account hold period of the subscription, specified in ISO 8601 format.",
+                      "type": "string"
+                    },
+                    "billingPeriodDuration": {
+                      "description": "Required. Immutable.",
+                      "type": "string"
+                    },
+                    "committedPaymentsCount": {
+                      "description": "Required. Immutable.",
+                      "format": "int32",
+                      "type": "integer"
+                    },
+                    "gracePeriodDuration": {
+                      "description": "Grace period of the subscription, specified in ISO 8601 format.",
+                      "type": "string"
+                    },
+                    "prorationMode": {
+                      "description": "The proration mode for the base plan determines what happens when a user switches to this plan from another base plan.",
+                      "enum": [
+                        "SUBSCRIPTION_PRORATION_MODE_UNSPECIFIED",
+                        "SUBSCRIPTION_PRORATION_MODE_CHARGE_ON_NEXT_BILLING_DATE",
+                        "SUBSCRIPTION_PRORATION_MODE_CHARGE_FULL_PRICE_IMMEDIATELY"
+                      ],
+                      "type": "string"
+                    },
+                    "renewalType": {
+                      "description": "Required. Immutable.",
+                      "enum": [
+                        "RENEWAL_TYPE_UNSPECIFIED",
+                        "RENEWAL_TYPE_RENEWS_WITHOUT_COMMITMENT",
+                        "RENEWAL_TYPE_RENEWS_WITH_COMMITMENT"
+                      ],
+                      "type": "string"
+                    },
+                    "resubscribeState": {
+                      "description": "Whether users should be able to resubscribe to this base plan in Google Play surfaces.",
+                      "enum": [
+                        "RESUBSCRIBE_STATE_UNSPECIFIED",
+                        "RESUBSCRIBE_STATE_ACTIVE",
+                        "RESUBSCRIBE_STATE_INACTIVE"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "offerTags": {
+                  "description": "List of up to 20 custom tags specified for this base plan, and returned to the app through the billing library.",
+                  "items": {
+                    "description": "Represents a custom tag specified for a product offer.",
+                    "properties": {
+                      "tag": {
+                        "description": "Must conform with RFC-1034.",
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "otherRegionsConfig": {
+                  "description": "Pricing information for any new locations Play may launch in the future.",
+                  "properties": {
+                    "eurPrice": {
+                      "description": "Required. Price in EUR to use for any new locations Play may launch in.",
+                      "properties": {
+                        "currencyCode": {
+                          "description": "The three-letter currency code defined in ISO 4217.",
+                          "type": "string"
+                        },
+                        "nanos": {
+                          "description": "Number of nano (10^-9) units of the amount.",
+                          "format": "int32",
+                          "type": "integer"
+                        },
+                        "units": {
+                          "description": "The whole units of the amount.",
+                          "format": "int64",
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "newSubscriberAvailability": {
+                      "description": "Whether the base plan is available for new subscribers in any new locations Play may launch in.",
+                      "type": "boolean"
+                    },
+                    "usdPrice": {
+                      "description": "Required. Price in USD to use for any new locations Play may launch in.",
+                      "properties": {
+                        "currencyCode": {
+                          "description": "The three-letter currency code defined in ISO 4217.",
+                          "type": "string"
+                        },
+                        "nanos": {
+                          "description": "Number of nano (10^-9) units of the amount.",
+                          "format": "int32",
+                          "type": "integer"
+                        },
+                        "units": {
+                          "description": "The whole units of the amount.",
+                          "format": "int64",
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                },
+                "prepaidBasePlanType": {
+                  "description": "Set when the base plan does not automatically renew at the end of the billing period.",
+                  "properties": {
+                    "billingPeriodDuration": {
+                      "description": "Required. Immutable.",
+                      "type": "string"
+                    },
+                    "timeExtension": {
+                      "description": "Whether users should be able to extend this prepaid base plan in Google Play surfaces.",
+                      "enum": [
+                        "TIME_EXTENSION_UNSPECIFIED",
+                        "TIME_EXTENSION_ACTIVE",
+                        "TIME_EXTENSION_INACTIVE"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "regionalConfigs": {
+                  "description": "Region-specific information for this base plan.",
+                  "items": {
+                    "description": "Configuration for a base plan specific to a region.",
+                    "properties": {
+                      "newSubscriberAvailability": {
+                        "description": "Whether the base plan in the specified region is available for new subscribers.",
+                        "type": "boolean"
+                      },
+                      "price": {
+                        "description": "The price of the base plan in the specified region.",
+                        "properties": {
+                          "currencyCode": {
+                            "description": "The three-letter currency code defined in ISO 4217.",
+                            "type": "string"
+                          },
+                          "nanos": {
+                            "description": "Number of nano (10^-9) units of the amount.",
+                            "format": "int32",
+                            "type": "integer"
+                          },
+                          "units": {
+                            "description": "The whole units of the amount.",
+                            "format": "int64",
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "regionCode": {
+                        "description": "Required. Region code this configuration applies to, as defined by ISO 3166-2, e.g. \"US\".",
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "listings": {
+            "description": "Required. List of localized listings for this subscription. Must contain at least an entry for the default language of the parent app.",
+            "items": {
+              "description": "The consumer-visible metadata of a subscription.",
+              "properties": {
+                "benefits": {
+                  "description": "A list of benefits shown to the user on platforms such as the Play Store and in restoration flows in the language of this listing.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "description": {
+                  "description": "The description of this subscription in the language of this listing.",
+                  "type": "string"
+                },
+                "languageCode": {
+                  "description": "Required. The language of this listing, as defined by BCP-47, e.g. \"en-US\".",
+                  "type": "string"
+                },
+                "title": {
+                  "description": "Required. The title of this subscription in the language of this listing.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "packageName": {
+            "description": "Immutable. Package name of the parent app.",
+            "type": "string"
+          },
+          "productId": {
+            "description": "Immutable. Unique product ID of the product. Unique within the parent app. Product IDs must be composed of lower-case letters (a-z), numbers (0-9), underscores (_) and dots (.). It must start with a lower-case letter or number, and be between 1 and 40 (inclusive) characters in length.",
+            "type": "string"
+          },
+          "restrictedPaymentCountries": {
+            "description": "Optional. Countries where the purchase of this subscription is restricted to payment methods registered in the same country. If empty, no payment location restrictions are imposed.",
+            "properties": {
+              "regionCodes": {
+                "description": "Required. Region codes to impose payment restrictions on, as defined by ISO 3166-2, e.g. \"US\".",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "taxAndComplianceSettings": {
+            "description": "Details about taxes and legal compliance.",
+            "properties": {
+              "eeaWithdrawalRightType": {
+                "description": "Digital content or service classification for products distributed to users in the European Economic Area (EEA).",
+                "enum": [
+                  "WITHDRAWAL_RIGHT_TYPE_UNSPECIFIED",
+                  "WITHDRAWAL_RIGHT_DIGITAL_CONTENT",
+                  "WITHDRAWAL_RIGHT_SERVICE"
+                ],
+                "type": "string"
+              },
+              "isTokenizedDigitalAsset": {
+                "description": "Whether this subscription is declared as a product representing a tokenized digital asset.",
+                "type": "boolean"
+              },
+              "productTaxCategoryCode": {
+                "description": "Product tax category code to assign to the subscription.",
+                "type": "string"
+              },
+              "regionalProductAgeRatingInfos": {
+                "description": "Regional age rating information.",
+                "items": {
+                  "description": "Details about the age rating for a specific geographic region.",
+                  "properties": {
+                    "productAgeRatingTier": {
+                      "description": "The age rating tier of a product for the given region.",
+                      "enum": [
+                        "PRODUCT_AGE_RATING_TIER_UNKNOWN",
+                        "PRODUCT_AGE_RATING_TIER_EVERYONE",
+                        "PRODUCT_AGE_RATING_TIER_THIRTEEN_AND_ABOVE",
+                        "PRODUCT_AGE_RATING_TIER_SIXTEEN_AND_ABOVE",
+                        "PRODUCT_AGE_RATING_TIER_EIGHTEEN_AND_ABOVE"
+                      ],
+                      "type": "string"
+                    },
+                    "regionCode": {
+                      "description": "Region code this configuration applies to, as defined by ISO 3166-2, e.g. \"US\".",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "taxRateInfoByRegionCode": {
+                "additionalProperties": {
+                  "description": "Specified details about taxation in a given geographical region.",
+                  "properties": {
+                    "eligibleForStreamingServiceTaxRate": {
+                      "description": "You must tell us if your app contains streaming products to correctly charge US state and local sales tax.",
+                      "type": "boolean"
+                    },
+                    "streamingTaxType": {
+                      "description": "To collect communications or amusement taxes in the United States, choose the appropriate tax category.",
+                      "enum": [
+                        "STREAMING_TAX_TYPE_UNSPECIFIED",
+                        "STREAMING_TAX_TYPE_TELCO_VIDEO_RENTAL",
+                        "STREAMING_TAX_TYPE_TELCO_VIDEO_SALES",
+                        "STREAMING_TAX_TYPE_TELCO_VIDEO_MULTI_CHANNEL",
+                        "STREAMING_TAX_TYPE_TELCO_AUDIO_RENTAL",
+                        "STREAMING_TAX_TYPE_TELCO_AUDIO_SALES",
+                        "STREAMING_TAX_TYPE_TELCO_AUDIO_MULTI_CHANNEL"
+                      ],
+                      "type": "string"
+                    },
+                    "taxTier": {
+                      "description": "Tax tier to specify reduced tax rate.",
+                      "enum": [
+                        "TAX_TIER_UNSPECIFIED",
+                        "TAX_TIER_BOOKS_1",
+                        "TAX_TIER_NEWS_1",
+                        "TAX_TIER_NEWS_2",
+                        "TAX_TIER_MUSIC_OR_AUDIO_1",
+                        "TAX_TIER_LIVE_OR_BROADCAST_1"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "description": "A mapping from region code to tax rate details.",
+                "type": "object"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "latencyTolerance": {
+        "description": "Optional. The latency tolerance for the propagation of this product update. Defaults to latency-sensitive. Values: `PRODUCT_UPDATE_LATENCY_TOLERANCE_UNSPECIFIED`: Defaults to PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_SENSITIVE; `PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_SENSITIVE`: The update will propagate to clients within several minutes on average and up to a few hours in rare cases. Throughput is limited to 7,200 updates per app per hour; `PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_TOLERANT`: The update will propagate to clients within 24 hours. Supports high throughput of up to 720,000 updates per app per hour using batch modification methods.",
+        "enum": [
+          "PRODUCT_UPDATE_LATENCY_TOLERANCE_UNSPECIFIED",
+          "PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_SENSITIVE",
+          "PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_TOLERANT"
+        ],
+        "type": "string"
+      },
+      "packageName": {
+        "description": "Immutable. Package name of the parent app.",
+        "type": "string"
+      },
+      "productId": {
+        "description": "Immutable. Unique product ID of the product. Unique within the parent app. Product IDs must be composed of lower-case letters (a-z), numbers (0-9), underscores (_) and dots (.). It must start with a lower-case letter or number, and be between 1 and 40 (inclusive) characters in length.",
+        "type": "string"
+      },
+      "regionsVersion.version": {
+        "description": "Required. A string representing the version of available regions being used for the specified resource. Regional prices and latest supported version for the resource have to be specified according to the information published in [this article](https://support.google.com/googleplay/android-developer/answer/10532353). Each time the supported locations substantially change, the version will be incremented. Using this field will ensure that creating and updating the resource with an older region's version and set of regional prices and currencies will succeed even though a new version is available.",
+        "type": "string"
+      },
+      "updateMask": {
+        "description": "Required. The list of fields to be updated.",
+        "format": "google-fieldmask",
+        "type": "string"
+      }
+    },
+    "required": [
+      "packageName",
+      "productId",
+      "body"
+    ],
+    "type": "object"
+  },
+  "media_download": false,
+  "media_upload": null,
+  "method": "PATCH",
+  "operation_id": "androidpublisher.monetization.subscriptions.patch",
+  "paginated": false,
+  "pagination": null,
+  "params": [
+    {
+      "api_name": "packageName",
+      "description": "Immutable. Package name of the parent app.",
+      "location": "Path",
+      "name": "packageName",
+      "repeated": false,
+      "required": true,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "productId",
+      "description": "Immutable. Unique product ID of the product. Unique within the parent app. Product IDs must be composed of lower-case letters (a-z), numbers (0-9), underscores (_) and dots (.). It must start with a lower-case letter or number, and be between 1 and 40 (inclusive) characters in length.",
+      "location": "Path",
+      "name": "productId",
+      "repeated": false,
+      "required": true,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "allowMissing",
+      "description": "Optional. If set to true, and the subscription with the given package_name and product_id doesn't exist, the subscription will be created. If a new subscription is created, update_mask is ignored.",
+      "location": "Query",
+      "name": "allowMissing",
+      "repeated": false,
+      "required": false,
+      "reserved_expansion": false,
+      "value_type": "Boolean"
+    },
+    {
+      "api_name": "latencyTolerance",
+      "description": "Optional. The latency tolerance for the propagation of this product update. Defaults to latency-sensitive. Values: `PRODUCT_UPDATE_LATENCY_TOLERANCE_UNSPECIFIED`: Defaults to PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_SENSITIVE; `PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_SENSITIVE`: The update will propagate to clients within several minutes on average and up to a few hours in rare cases. Throughput is limited to 7,200 updates per app per hour; `PRODUCT_UPDATE_LATENCY_TOLERANCE_LATENCY_TOLERANT`: The update will propagate to clients within 24 hours. Supports high throughput of up to 720,000 updates per app per hour using batch modification methods.",
+      "location": "Query",
+      "name": "latencyTolerance",
+      "repeated": false,
+      "required": false,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "regionsVersion.version",
+      "description": "Required. A string representing the version of available regions being used for the specified resource. Regional prices and latest supported version for the resource have to be specified according to the information published in [this article](https://support.google.com/googleplay/android-developer/answer/10532353). Each time the supported locations substantially change, the version will be incremented. Using this field will ensure that creating and updating the resource with an older region's version and set of regional prices and currencies will succeed even though a new version is available.",
+      "location": "Query",
+      "name": "regionsVersion.version",
+      "repeated": false,
+      "required": false,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "updateMask",
+      "description": "Required. The list of fields to be updated.",
+      "location": "Query",
+      "name": "updateMask",
+      "repeated": false,
+      "required": false,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "body",
+      "description": "Request body: `Subscription` object. A single subscription for an app.",
+      "location": "Body",
+      "name": "body",
+      "repeated": false,
+      "required": true,
+      "reserved_expansion": false,
+      "value_type": "Object"
+    }
+  ],
+  "path": "/androidpublisher/v3/applications/{packageName}/subscriptions/{productId}",
+  "response": "Json",
+  "scopes": [
+    "https://www.googleapis.com/auth/androidpublisher"
+  ],
+  "summary": "Updates an existing subscription.",
+  "tool_name": "patch_subscription",
+  "toolset": "subscriptions"
+}

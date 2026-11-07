@@ -1,0 +1,533 @@
+# Файл-дополнение к снимкам discovery-документов Google (spec/*.json).
+#
+# Здесь всё, чего нет в discovery: сервисы и их снимки, наборы инструментов, имена
+# инструментов, исключения из уровня доступа, устаревшие и исключённые методы. Методы
+# называются по `id` из discovery (`androidpublisher.edits.tracks.update`), ресурсы — по
+# `id` без имени метода (`androidpublisher.edits.tracks`). Ресурс с методами без набора,
+# ссылка на метод или ресурс, которых нет в снимках, повтор имени инструмента, имя длиннее
+# 40 символов и неизвестные ключи — ошибка сборки (build.rs).
+#
+# Тексты description, reason и note — для агента, на английском.
+
+# ---------------------------------------------------------------------------
+# Сервисы: slug (`name` discovery), версия, файл снимка в spec/. Снимки и их SHA-256
+# пишет только spec/update_spec.py.
+# ---------------------------------------------------------------------------
+
+[[apis]]
+slug = "androidpublisher"
+version = "v3"
+file = "androidpublisher.v3.json"
+
+[[apis]]
+slug = "playdeveloperreporting"
+version = "v1beta1"
+file = "playdeveloperreporting.v1beta1.json"
+
+[[apis]]
+slug = "gamesConfiguration"
+version = "v1configuration"
+file = "gamesConfiguration.v1configuration.json"
+
+[[apis]]
+slug = "gamesManagement"
+version = "v1management"
+file = "gamesManagement.v1management.json"
+
+[[apis]]
+slug = "playcustomapp"
+version = "v1"
+file = "playcustomapp.v1.json"
+
+# ---------------------------------------------------------------------------
+# Наборы инструментов (--toolsets) в порядке вывода. Каждый ресурс discovery с методами
+# входит ровно в один набор; вложенные ресурсы перечисляются отдельно. Набор без ресурсов
+# (reports) состоит только из составных инструментов.
+# ---------------------------------------------------------------------------
+
+[[toolsets]]
+slug = "apps"
+description = "Apps: find the apps the service account can access, release filter options, the data safety declaration, Play App Signing with a self-hosted Cloud KMS key."
+default = true
+resources = [
+    "playdeveloperreporting.apps",
+    "androidpublisher.applications",
+    "androidpublisher.appsigning",
+    "playcustomapp.accounts.customApps",
+]
+
+[[toolsets]]
+slug = "releases"
+description = "Releases through edits: open, validate and commit an edit, tracks and their releases, upload app bundles, APKs, deobfuscation and expansion files, country availability, testers, device tier configs, app recovery actions."
+default = true
+resources = [
+    "androidpublisher.edits",
+    "androidpublisher.edits.tracks",
+    "androidpublisher.edits.bundles",
+    "androidpublisher.edits.apks",
+    "androidpublisher.edits.deobfuscationfiles",
+    "androidpublisher.edits.expansionfiles",
+    "androidpublisher.edits.countryavailability",
+    "androidpublisher.edits.testers",
+    "androidpublisher.applications.tracks.releases",
+    "androidpublisher.applications.deviceTierConfigs",
+    "androidpublisher.apprecovery",
+]
+
+[[toolsets]]
+slug = "listing"
+description = "Store listing inside an edit: localized listings (title, short and full description, video), screenshots and graphics, app details (default language, contact details)."
+resources = [
+    "androidpublisher.edits.listings",
+    "androidpublisher.edits.images",
+    "androidpublisher.edits.details",
+]
+
+[[toolsets]]
+slug = "reviews"
+description = "User reviews: list and read reviews, reply to a review publicly."
+default = true
+resources = ["androidpublisher.reviews"]
+
+[[toolsets]]
+slug = "vitals"
+description = "Android vitals (Play Developer Reporting API): crash, ANR, slow start, slow rendering, wakeup, wakelock, LMK and memory metrics, error counts, error issues and reports, anomalies."
+default = true
+resources = [
+    "playdeveloperreporting.vitals.crashrate",
+    "playdeveloperreporting.vitals.anrrate",
+    "playdeveloperreporting.vitals.slowstartrate",
+    "playdeveloperreporting.vitals.slowrenderingrate",
+    "playdeveloperreporting.vitals.excessivewakeuprate",
+    "playdeveloperreporting.vitals.stuckbackgroundwakelockrate",
+    "playdeveloperreporting.vitals.lmkrate",
+    "playdeveloperreporting.vitals.anonrssandswapmemoryusage",
+    "playdeveloperreporting.vitals.bitmapmemoryusage",
+    "playdeveloperreporting.vitals.errors.counts",
+    "playdeveloperreporting.vitals.errors.issues",
+    "playdeveloperreporting.vitals.errors.reports",
+    "playdeveloperreporting.anomalies",
+]
+
+[[toolsets]]
+slug = "products"
+description = "One-time products: one-time products, purchase options and offers, legacy in-app products, regional price conversion."
+resources = [
+    "androidpublisher.monetization",
+    "androidpublisher.monetization.onetimeproducts",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers",
+    "androidpublisher.inappproducts",
+]
+
+[[toolsets]]
+slug = "subscriptions"
+description = "Subscriptions: subscription products, base plans (activation, price migration), subscription offers."
+resources = [
+    "androidpublisher.monetization.subscriptions",
+    "androidpublisher.monetization.subscriptions.basePlans",
+    "androidpublisher.monetization.subscriptions.basePlans.offers",
+]
+
+[[toolsets]]
+slug = "purchases"
+description = "Purchases and orders: verify, acknowledge and consume product purchases, subscription purchases (cancel, defer, revoke), voided purchases, orders and refunds, external transactions."
+resources = [
+    "androidpublisher.purchases.products",
+    "androidpublisher.purchases.productsv2",
+    "androidpublisher.purchases.subscriptions",
+    "androidpublisher.purchases.subscriptionsv2",
+    "androidpublisher.purchases.voidedpurchases",
+    "androidpublisher.orders",
+    "androidpublisher.externaltransactions",
+]
+
+[[toolsets]]
+slug = "users"
+description = "Developer account users and their permissions: users of the developer account and per-app grants."
+resources = ["androidpublisher.users", "androidpublisher.grants"]
+
+[[toolsets]]
+slug = "distribution"
+description = "Distribution artifacts: internal app sharing uploads, APKs generated from app bundles, system APK variants."
+resources = [
+    "androidpublisher.internalappsharingartifacts",
+    "androidpublisher.generatedapks",
+    "androidpublisher.systemapks.variants",
+]
+
+[[toolsets]]
+slug = "reports"
+description = "Reports from the Play Console Cloud Storage bucket: earnings, sales, statistics and other monthly reports."
+resources = []
+
+[[toolsets]]
+slug = "games"
+description = "Play Games Services: achievement and leaderboard configurations, resetting draft achievements, events and scores, hidden players."
+resources = [
+    "gamesConfiguration.achievementConfigurations",
+    "gamesConfiguration.leaderboardConfigurations",
+    "gamesManagement.achievements",
+    "gamesManagement.events",
+    "gamesManagement.scores",
+    "gamesManagement.applications",
+    "gamesManagement.players",
+]
+
+[[toolsets]]
+slug = "app-stores"
+description = "Registered third-party app stores: hosted apps, their APKs, images and policy declarations, publish status, recent app views and update events in the store catalog."
+resources = [
+    "androidpublisher.appstoreappsreview",
+    "androidpublisher.appstorecatalog.recentappviews",
+    "androidpublisher.appstorecatalog.recentupdateevents",
+]
+
+# ---------------------------------------------------------------------------
+# Имена инструментов: «глагол_ресурс».
+#
+# Имя строится по шаблону метода из [naming.verbs] (своё для сервиса — в
+# [naming.api_verbs.<slug>]): {singular} и {plural} — имя ресурса в единственном
+# и множественном числе. Имя ресурса — цепочка сегментов id ресурса в snake_case:
+# родительские в единственном числе, последний — в нужном. Единственное число по
+# умолчанию: `ies` → `y`, иначе без конечной `s`. [naming.nouns] задаёт имя ресурса
+# целиком — `[единственное, множественное]` или одна строка, если формы совпадают;
+# пустая строка убирает сегмент из имён вложенных ресурсов. Метод без шаблона
+# называется в [naming.overrides].
+# ---------------------------------------------------------------------------
+
+[naming.verbs]
+list = "list_{plural}"
+get = "get_{singular}"
+insert = "create_{singular}"
+create = "create_{singular}"
+update = "update_{singular}"
+patch = "patch_{singular}"
+delete = "delete_{singular}"
+deleteall = "delete_all_{plural}"
+upload = "upload_{singular}"
+download = "download_{singular}"
+query = "query_{singular}"
+search = "search_{plural}"
+batchGet = "batch_get_{plural}"
+batchget = "batch_get_{plural}"
+batchUpdate = "batch_update_{plural}"
+batchDelete = "batch_delete_{plural}"
+batchUpdateStates = "batch_update_{singular}_states"
+migratePrices = "migrate_{singular}_prices"
+batchMigratePrices = "batch_migrate_{singular}_prices"
+activate = "activate_{singular}"
+deactivate = "deactivate_{singular}"
+archive = "archive_{singular}"
+cancel = "cancel_{singular}"
+commit = "commit_{singular}"
+validate = "validate_{singular}"
+deploy = "deploy_{singular}"
+addTargeting = "add_{singular}_targeting"
+reply = "reply_{singular}"
+acknowledge = "acknowledge_{singular}"
+consume = "consume_{singular}"
+revoke = "revoke_{singular}"
+defer = "defer_{singular}"
+refund = "refund_{singular}"
+reviewrefund = "review_{singular}_refund"
+fetchReleaseFilterOptions = "fetch_{singular}_release_filter_options"
+hide = "hide_{singular}"
+unhide = "unhide_{singular}"
+reset = "reset_{singular}"
+resetAll = "reset_all_{plural}"
+resetForAllPlayers = "reset_draft_{singular}"
+resetMultipleForAllPlayers = "reset_draft_{plural}"
+resetAllForAllPlayers = "reset_all_draft_{plural}"
+
+[naming.api_verbs.playdeveloperreporting]
+# `get` у метрик Reporting API описывает набор метрик (измерения, свежесть данных).
+get = "get_{singular}_metric_set"
+
+[naming.nouns]
+"androidpublisher.applications" = ["app", "apps"]
+"androidpublisher.apprecovery" = ["app_recovery", "app_recoveries"]
+"androidpublisher.appstorecatalog" = ""
+"androidpublisher.appstorecatalog.recentappviews" = ["recent_app_view", "recent_app_views"]
+"androidpublisher.appstorecatalog.recentupdateevents" = ["recent_update_event", "recent_update_events"]
+"androidpublisher.edits.countryavailability" = "edit_country_availability"
+"androidpublisher.edits.deobfuscationfiles" = ["edit_deobfuscation_file", "edit_deobfuscation_files"]
+"androidpublisher.edits.details" = "edit_details"
+"androidpublisher.edits.expansionfiles" = ["edit_expansion_file", "edit_expansion_files"]
+"androidpublisher.edits.testers" = "edit_testers"
+"androidpublisher.generatedapks" = ["generated_apk", "generated_apks"]
+"androidpublisher.inappproducts" = ["in_app_product", "in_app_products"]
+"androidpublisher.monetization" = ""
+"androidpublisher.monetization.onetimeproducts" = ["one_time_product", "one_time_products"]
+"androidpublisher.monetization.onetimeproducts.purchaseOptions" = ["purchase_option", "purchase_options"]
+"androidpublisher.monetization.onetimeproducts.purchaseOptions.offers" = ["one_time_offer", "one_time_offers"]
+"androidpublisher.monetization.subscriptions.basePlans" = ["base_plan", "base_plans"]
+"androidpublisher.monetization.subscriptions.basePlans.offers" =["subscription_offer", "subscription_offers"]
+"androidpublisher.purchases" = ""
+"androidpublisher.purchases.products" = ["product_purchase", "product_purchases"]
+"androidpublisher.purchases.productsv2" = ["product_purchase_v2", "product_purchases_v2"]
+"androidpublisher.purchases.subscriptions" = ["subscription_purchase", "subscription_purchases"]
+"androidpublisher.purchases.subscriptionsv2" = ["subscription_purchase_v2", "subscription_purchases_v2"]
+"androidpublisher.purchases.voidedpurchases" = ["voided_purchase", "voided_purchases"]
+"androidpublisher.systemapks" = "system_apk"
+"playdeveloperreporting.vitals" = ""
+"playdeveloperreporting.vitals.anonrssandswapmemoryusage" = "anon_rss_swap_memory"
+"playdeveloperreporting.vitals.anrrate" = "anr_rate"
+"playdeveloperreporting.vitals.bitmapmemoryusage" = "bitmap_memory_usage"
+"playdeveloperreporting.vitals.crashrate" = "crash_rate"
+"playdeveloperreporting.vitals.excessivewakeuprate" = "excessive_wakeup_rate"
+"playdeveloperreporting.vitals.lmkrate" = "lmk_rate"
+"playdeveloperreporting.vitals.slowrenderingrate" = "slow_rendering_rate"
+"playdeveloperreporting.vitals.slowstartrate" = "slow_start_rate"
+"playdeveloperreporting.vitals.stuckbackgroundwakelockrate" = "stuck_wakelock_rate"
+"gamesConfiguration.achievementConfigurations" = ["achievement_config", "achievement_configs"]
+"gamesConfiguration.leaderboardConfigurations" = ["leaderboard_config", "leaderboard_configs"]
+"gamesManagement.scores" = ["leaderboard_score", "leaderboard_scores"]
+
+[naming.overrides]
+"androidpublisher.applications.dataSafety" = "update_data_safety"
+"androidpublisher.appsigning.enrollApp" = "enroll_app_signing"
+"androidpublisher.appsigning.rotateAppSigningKey" = "rotate_app_signing_key"
+"androidpublisher.appstoreappsreview.createappstorehostedapp" = "create_hosted_app"
+"androidpublisher.appstoreappsreview.updateappstorehostedapp" = "update_hosted_app"
+"androidpublisher.appstoreappsreview.updateappstorehostedapppublishstatus" = "update_hosted_app_publish_status"
+"androidpublisher.appstoreappsreview.uploadapk" = "upload_hosted_app_apk"
+"androidpublisher.appstoreappsreview.uploadappstoreapppolicydeclarationfile" = "upload_hosted_app_policy_file"
+"androidpublisher.appstoreappsreview.uploadimage" = "upload_hosted_app_image"
+"androidpublisher.edits.apks.addexternallyhosted" = "add_externally_hosted_apk"
+"androidpublisher.externaltransactions.createexternaltransaction" = "create_external_transaction"
+"androidpublisher.externaltransactions.getexternaltransaction" = "get_external_transaction"
+"androidpublisher.externaltransactions.refundexternaltransaction" = "refund_external_transaction"
+"androidpublisher.internalappsharingartifacts.uploadapk" = "upload_internal_sharing_apk"
+"androidpublisher.internalappsharingartifacts.uploadbundle" = "upload_internal_sharing_bundle"
+"androidpublisher.monetization.convertRegionPrices" = "convert_region_prices"
+"androidpublisher.purchases.productsv2.getproductpurchasev2" = "get_product_purchase_v2"
+"gamesManagement.applications.listHidden" = "list_hidden_players"
+
+# ---------------------------------------------------------------------------
+# Уровни доступа. По умолчанию: GET — чтение, DELETE — удаление, остальное — запись.
+# Исключения (правила проекта по безопасности):
+# - удаление: публикация edit, публичные ответы на отзывы, действия с покупками,
+#   заказами, возвратами и внешними транзакциями, активация, деактивация и миграция
+#   цен, удаление товаров пакетом, пользователи и права, восстановление приложений,
+#   ключ подписи, декларация безопасности данных, отправка приложения стороннего магазина
+#   на проверку, сброс данных всех игроков;
+# - запись: удаление внутри открытого edit (вступает в силу только при commit);
+# - чтение: POST-методы, которые ничего не меняют.
+# reason попадает в описание инструмента.
+# ---------------------------------------------------------------------------
+
+[[access]]
+level = "destructive"
+reason = "commits the edit: all its changes (releases, rollouts, store listing) go live on Google Play."
+methods = ["androidpublisher.edits.commit"]
+
+[[access]]
+level = "destructive"
+reason = "posts a public reply that users see on Google Play."
+methods = ["androidpublisher.reviews.reply"]
+
+[[access]]
+level = "destructive"
+reason = "changes the state of a user's purchase."
+methods = [
+    "androidpublisher.purchases.products.acknowledge",
+    "androidpublisher.purchases.products.consume",
+    "androidpublisher.purchases.subscriptions.acknowledge",
+]
+
+[[access]]
+level = "destructive"
+reason = "cancels, defers or revokes a user's subscription."
+methods = [
+    "androidpublisher.purchases.subscriptions.cancel",
+    "androidpublisher.purchases.subscriptions.defer",
+    "androidpublisher.purchases.subscriptionsv2.cancel",
+    "androidpublisher.purchases.subscriptionsv2.defer",
+    "androidpublisher.purchases.subscriptionsv2.revoke",
+]
+
+[[access]]
+level = "destructive"
+reason = "moves real money: refunds an order or answers a chargeback."
+methods = ["androidpublisher.orders.refund", "androidpublisher.orders.reviewrefund"]
+
+[[access]]
+level = "destructive"
+reason = "reports or refunds a real-money external transaction."
+methods = [
+    "androidpublisher.externaltransactions.createexternaltransaction",
+    "androidpublisher.externaltransactions.refundexternaltransaction",
+]
+
+[[access]]
+level = "destructive"
+reason = "changes what users can buy or what subscribers pay."
+methods = [
+    "androidpublisher.monetization.subscriptions.basePlans.activate",
+    "androidpublisher.monetization.subscriptions.basePlans.deactivate",
+    "androidpublisher.monetization.subscriptions.basePlans.batchUpdateStates",
+    "androidpublisher.monetization.subscriptions.basePlans.migratePrices",
+    "androidpublisher.monetization.subscriptions.basePlans.batchMigratePrices",
+    "androidpublisher.monetization.subscriptions.basePlans.offers.activate",
+    "androidpublisher.monetization.subscriptions.basePlans.offers.deactivate",
+    "androidpublisher.monetization.subscriptions.basePlans.offers.batchUpdateStates",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.batchUpdateStates",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers.activate",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers.deactivate",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers.cancel",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers.batchUpdateStates",
+]
+
+[[access]]
+level = "destructive"
+reason = "changes an existing product or offer, including the prices that buyers and subscribers pay."
+methods = [
+    "androidpublisher.inappproducts.update",
+    "androidpublisher.inappproducts.patch",
+    "androidpublisher.inappproducts.batchUpdate",
+    "androidpublisher.monetization.subscriptions.patch",
+    "androidpublisher.monetization.subscriptions.batchUpdate",
+    "androidpublisher.monetization.subscriptions.basePlans.offers.patch",
+    "androidpublisher.monetization.subscriptions.basePlans.offers.batchUpdate",
+    "androidpublisher.monetization.onetimeproducts.patch",
+    "androidpublisher.monetization.onetimeproducts.batchUpdate",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers.batchUpdate",
+]
+
+[[access]]
+level = "destructive"
+reason = "deletes products in a batch."
+methods = [
+    "androidpublisher.inappproducts.batchDelete",
+    "androidpublisher.monetization.onetimeproducts.batchDelete",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.batchDelete",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers.batchDelete",
+]
+
+[[access]]
+level = "destructive"
+reason = "changes who has access to the developer account and with which permissions."
+methods = [
+    "androidpublisher.users.create",
+    "androidpublisher.users.patch",
+    "androidpublisher.grants.create",
+    "androidpublisher.grants.patch",
+]
+
+[[access]]
+level = "destructive"
+reason = "starts or stops an app recovery action for the targeted users."
+methods = ["androidpublisher.apprecovery.deploy", "androidpublisher.apprecovery.cancel"]
+
+[[access]]
+level = "destructive"
+reason = "changes the app signing key; this cannot be undone."
+methods = [
+    "androidpublisher.appsigning.enrollApp",
+    "androidpublisher.appsigning.rotateAppSigningKey",
+]
+
+[[access]]
+level = "destructive"
+reason = "creates and publishes a new private app for the given organizations; an app cannot be deleted."
+methods = ["playcustomapp.accounts.customApps.create"]
+
+[[access]]
+level = "destructive"
+reason = "publishes the data safety declaration on Google Play."
+methods = ["androidpublisher.applications.dataSafety"]
+
+[[access]]
+level = "destructive"
+reason = "sends the hosted app for review or changes its publish status in the app store."
+methods = [
+    "androidpublisher.appstoreappsreview.updateappstorehostedapp",
+    "androidpublisher.appstoreappsreview.updateappstorehostedapppublishstatus",
+]
+
+[[access]]
+level = "destructive"
+reason = "resets the progress of all players (draft items only)."
+methods = [
+    "gamesManagement.achievements.resetForAllPlayers",
+    "gamesManagement.achievements.resetMultipleForAllPlayers",
+    "gamesManagement.achievements.resetAllForAllPlayers",
+    "gamesManagement.events.resetForAllPlayers",
+    "gamesManagement.events.resetMultipleForAllPlayers",
+    "gamesManagement.events.resetAllForAllPlayers",
+    "gamesManagement.scores.resetForAllPlayers",
+    "gamesManagement.scores.resetMultipleForAllPlayers",
+    "gamesManagement.scores.resetAllForAllPlayers",
+]
+
+[[access]]
+level = "write"
+reason = "changes inside an open edit take effect only when the edit is committed."
+methods = [
+    "androidpublisher.edits.delete",
+    "androidpublisher.edits.images.delete",
+    "androidpublisher.edits.images.deleteall",
+    "androidpublisher.edits.listings.delete",
+    "androidpublisher.edits.listings.deleteall",
+]
+
+[[access]]
+level = "write"
+reason = "reversible: the player can be hidden again."
+methods = ["gamesManagement.players.unhide"]
+
+[[access]]
+level = "read"
+reason = "the POST request does not change anything."
+methods = [
+    "androidpublisher.edits.validate",
+    "androidpublisher.monetization.convertRegionPrices",
+    "androidpublisher.monetization.subscriptions.basePlans.offers.batchGet",
+    "androidpublisher.monetization.onetimeproducts.purchaseOptions.offers.batchGet",
+    "playdeveloperreporting.vitals.anonrssandswapmemoryusage.query",
+    "playdeveloperreporting.vitals.anrrate.query",
+    "playdeveloperreporting.vitals.bitmapmemoryusage.query",
+    "playdeveloperreporting.vitals.crashrate.query",
+    "playdeveloperreporting.vitals.errors.counts.query",
+    "playdeveloperreporting.vitals.excessivewakeuprate.query",
+    "playdeveloperreporting.vitals.lmkrate.query",
+    "playdeveloperreporting.vitals.slowrenderingrate.query",
+    "playdeveloperreporting.vitals.slowstartrate.query",
+    "playdeveloperreporting.vitals.stuckbackgroundwakelockrate.query",
+]
+
+# ---------------------------------------------------------------------------
+# Устаревшие методы. Методы с `deprecated: true` исключаются сами; здесь — замены для
+# агента и методы, которые Google объявил устаревшими только в описании. replacement —
+# id зарегистрированного метода, его инструмент попадает в подсказку `api_search`.
+# ---------------------------------------------------------------------------
+
+[[deprecated]]
+method = "androidpublisher.monetization.subscriptions.archive"
+replacement = "androidpublisher.monetization.subscriptions.basePlans.deactivate"
+note = "Subscription archiving is no longer supported: deactivate the base plans to stop new sign-ups."
+
+[[deprecated]]
+method = "androidpublisher.purchases.subscriptions.cancel"
+replacement = "androidpublisher.purchases.subscriptionsv2.cancel"
+
+[[deprecated]]
+method = "androidpublisher.purchases.subscriptions.defer"
+replacement = "androidpublisher.purchases.subscriptionsv2.defer"
+
+# ---------------------------------------------------------------------------
+# Исключённые методы: не регистрируются как инструменты, но находятся `api_search` и
+# вызываются через `api_request`.
+# ---------------------------------------------------------------------------
+
+[[exclude]]
+methods = [
+    "gamesManagement.achievements.reset",
+    "gamesManagement.achievements.resetAll",
+    "gamesManagement.events.reset",
+    "gamesManagement.events.resetAll",
+    "gamesManagement.scores.reset",
+    "gamesManagement.scores.resetAll",
+]
+note = "Resets data of the currently authenticated player (a tester account), which a service account is not; reset draft items for all players instead."

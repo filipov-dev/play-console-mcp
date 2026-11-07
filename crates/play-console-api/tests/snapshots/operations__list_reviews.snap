@@ -1,0 +1,113 @@
+---
+source: crates/play-console-api/tests/operations.rs
+expression: "snapshot_view(op(\"list_reviews\"))"
+---
+{
+  "access": "read",
+  "api": "androidpublisher",
+  "body": null,
+  "description": "Paginated: pass `tokenPagination.nextPageToken` from the response as `token` to get the next page.",
+  "in_edit": false,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "maxResults": {
+        "description": "How many results the list operation should return.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "packageName": {
+        "description": "Package name of the app.",
+        "type": "string"
+      },
+      "startIndex": {
+        "description": "The index of the first element to return.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "token": {
+        "description": "Pagination token. If empty, list starts at the first review.",
+        "type": "string"
+      },
+      "translationLanguage": {
+        "description": "Language localization code.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "packageName"
+    ],
+    "type": "object"
+  },
+  "media_download": false,
+  "media_upload": null,
+  "method": "GET",
+  "operation_id": "androidpublisher.reviews.list",
+  "paginated": true,
+  "pagination": {
+    "request_param": "token",
+    "response_field": "/tokenPagination/nextPageToken"
+  },
+  "params": [
+    {
+      "api_name": "packageName",
+      "description": "Package name of the app.",
+      "location": "Path",
+      "name": "packageName",
+      "repeated": false,
+      "required": true,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "maxResults",
+      "description": "How many results the list operation should return.",
+      "location": "Query",
+      "name": "maxResults",
+      "repeated": false,
+      "required": false,
+      "reserved_expansion": false,
+      "value_type": "Integer"
+    },
+    {
+      "api_name": "startIndex",
+      "description": "The index of the first element to return.",
+      "location": "Query",
+      "name": "startIndex",
+      "repeated": false,
+      "required": false,
+      "reserved_expansion": false,
+      "value_type": "Integer"
+    },
+    {
+      "api_name": "token",
+      "description": "Pagination token. If empty, list starts at the first review.",
+      "location": "Query",
+      "name": "token",
+      "repeated": false,
+      "required": false,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "translationLanguage",
+      "description": "Language localization code.",
+      "location": "Query",
+      "name": "translationLanguage",
+      "repeated": false,
+      "required": false,
+      "reserved_expansion": false,
+      "value_type": "String"
+    }
+  ],
+  "path": "/androidpublisher/v3/applications/{packageName}/reviews",
+  "response": "Json",
+  "scopes": [
+    "https://www.googleapis.com/auth/androidpublisher"
+  ],
+  "summary": "Lists all reviews.",
+  "tool_name": "list_reviews",
+  "toolset": "reviews"
+}

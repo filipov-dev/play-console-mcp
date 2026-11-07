@@ -1,0 +1,36 @@
+[package]
+name = "play-console-mcp-core"
+description = "Transport-agnostic MCP tools for Google Play Console APIs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Параллельные запросы составных инструментов (join, ограниченная параллельность).
+futures = "0.3.34"
+play-console-api = { version = "0.1.0", path = "../play-console-api" }
+jaq-core = "3.1.2"
+jaq-json = { version = "2.0.3", features = ["serde"] }
+jaq-std = "3.0.4"
+percent-encoding = "2.3.2"
+regex = "1.13.1"
+rmcp = { version = "3.8.0", default-features = false, features = ["server"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Процесс фильтра `jq`, таймауты, уведомления о смене списка инструментов; распаковка и
+# перекодировка скачанных отчётов — в spawn_blocking.
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tracing = "0.1.44"
+# Отчёты Play Console в zip: только deflate на zlib-rs (чистый Rust, без C, собирается под musl).
+zip = { version = "9.4.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+rmcp = { version = "3.8.0", default-features = false, features = ["client", "server"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "rt-multi-thread"] }
+wiremock = "0.6.5"
+
+[lints]
+workspace = true

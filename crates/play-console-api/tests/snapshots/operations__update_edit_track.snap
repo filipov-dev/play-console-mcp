@@ -1,0 +1,179 @@
+---
+source: crates/play-console-api/tests/operations.rs
+expression: "snapshot_view(op(\"update_edit_track\"))"
+---
+{
+  "access": "write",
+  "api": "androidpublisher",
+  "body": "Json",
+  "description": "Works inside an edit: `editId` comes from `create_edit`. Changes go live only after `commit_edit`.",
+  "in_edit": true,
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "Request body: `Track` object. A track configuration. The resource for TracksService.",
+        "properties": {
+          "releases": {
+            "description": "In a read request, represents all active releases in the track. In an update request, represents desired changes.",
+            "items": {
+              "description": "A release within a track.",
+              "properties": {
+                "countryTargeting": {
+                  "description": "Restricts a release to a specific set of countries.",
+                  "properties": {
+                    "countries": {
+                      "description": "Countries to target, specified as two letter [CLDR codes](https://unicode.org/cldr/charts/latest/supplemental/territory_containment_un_m_49.html).",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "includeRestOfWorld": {
+                      "description": "Include \"rest of world\" as well as explicitly targeted countries.",
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                },
+                "inAppUpdatePriority": {
+                  "description": "In-app update priority of the release.",
+                  "format": "int32",
+                  "type": "integer"
+                },
+                "name": {
+                  "description": "The release name.",
+                  "type": "string"
+                },
+                "releaseNotes": {
+                  "description": "A description of what is new in this release.",
+                  "items": {
+                    "description": "Localized text in given language.",
+                    "properties": {
+                      "language": {
+                        "description": "Language localization code (a BCP-47 language tag; for example, \"de-AT\" for Austrian German).",
+                        "type": "string"
+                      },
+                      "text": {
+                        "description": "The text in the given language.",
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "status": {
+                  "description": "The status of the release.",
+                  "enum": [
+                    "statusUnspecified",
+                    "draft",
+                    "inProgress",
+                    "halted",
+                    "completed"
+                  ],
+                  "type": "string"
+                },
+                "userFraction": {
+                  "description": "Fraction of users who are eligible for a staged release.",
+                  "format": "double",
+                  "type": "number"
+                },
+                "versionCodes": {
+                  "description": "Version codes of all APKs in the release.",
+                  "items": {
+                    "format": "int64",
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "track": {
+            "description": "Identifier of the track. Form factor tracks have a special prefix as an identifier, for example `wear:production`, `automotive:production`. [More on track name](https://developers.google.com/android-publisher/tracks#ff-track-name)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "editId": {
+        "description": "Identifier of the edit.",
+        "type": "string"
+      },
+      "packageName": {
+        "description": "Package name of the app.",
+        "type": "string"
+      },
+      "track": {
+        "description": "Identifier of the track. [More on track name](https://developers.google.com/android-publisher/tracks#ff-track-name)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "packageName",
+      "editId",
+      "track",
+      "body"
+    ],
+    "type": "object"
+  },
+  "media_download": false,
+  "media_upload": null,
+  "method": "PUT",
+  "operation_id": "androidpublisher.edits.tracks.update",
+  "paginated": false,
+  "pagination": null,
+  "params": [
+    {
+      "api_name": "packageName",
+      "description": "Package name of the app.",
+      "location": "Path",
+      "name": "packageName",
+      "repeated": false,
+      "required": true,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "editId",
+      "description": "Identifier of the edit.",
+      "location": "Path",
+      "name": "editId",
+      "repeated": false,
+      "required": true,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "track",
+      "description": "Identifier of the track. [More on track name](https://developers.google.com/android-publisher/tracks#ff-track-name)",
+      "location": "Path",
+      "name": "track",
+      "repeated": false,
+      "required": true,
+      "reserved_expansion": false,
+      "value_type": "String"
+    },
+    {
+      "api_name": "body",
+      "description": "Request body: `Track` object. A track configuration. The resource for TracksService.",
+      "location": "Body",
+      "name": "body",
+      "repeated": false,
+      "required": true,
+      "reserved_expansion": false,
+      "value_type": "Object"
+    }
+  ],
+  "path": "/androidpublisher/v3/applications/{packageName}/edits/{editId}/tracks/{track}",
+  "response": "Json",
+  "scopes": [
+    "https://www.googleapis.com/auth/androidpublisher"
+  ],
+  "summary": "Updates a track.",
+  "tool_name": "update_edit_track",
+  "toolset": "releases"
+}
