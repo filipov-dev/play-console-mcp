@@ -1944,7 +1944,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "play-console-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "insta",
@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "play-console-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "play-console-mcp-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures",
  "jaq-core",

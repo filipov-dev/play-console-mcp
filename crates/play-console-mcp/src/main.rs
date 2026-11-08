@@ -7,6 +7,7 @@
 mod browser;
 mod cli;
 mod clients;
+mod guide;
 mod login;
 mod profiles;
 mod ui;

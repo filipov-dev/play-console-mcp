@@ -10,8 +10,13 @@
 //! При любой ошибке `auth login` ничего не сохраняет: ключ записывается после проверки, а
 //! если затем не удалось записать файл профилей, прежний ключ возвращается на место.
 //!
+//! Без `--key-file` и `--key-stdin` в терминале `auth login` спрашивает, есть ли уже файл
+//! ключа, и если нет — проводит по шагам мастера ([`crate::guide`]), открывая каждую
+//! страницу в браузере. `--silent` — тихий режим для скриптов и агентов: ни вопросов, ни
+//! браузера, ни вывода, кроме ошибок; ключ — только из `--key-file` или `--key-stdin`.
+//!
 //! После сохранения `auth login` в терминале предлагает удалить исходный файл (по
-//! умолчанию — нет). Без терминала (CI, скрипты) вопроса нет и файл не трогается.
+//! умолчанию — нет). Без терминала (CI, скрипты, `--silent`) вопроса нет и файл не трогается.
 
 use std::path::PathBuf;
 
@@ -22,17 +27,24 @@ use play_console_api::key::mask_email;
 use serde_json::json;
 
 pub use super::ProfileArg;
+use crate::browser::{BrowserEnv, decide};
+use crate::guide::GuideOptions;
 use crate::login::{KeySource, offer_to_delete_key_file, store_new_key};
 use crate::profiles::{ProfileRepo, validate_bucket, validate_package, validate_profile_name};
-use crate::ui::{TerminalUi, Ui};
+use crate::ui::{SilentUi, TerminalUi, Ui};
 use crate::verify::{ApiVerifier, KeyVerifier, check_request};
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
     /// Store the JSON key of a Google Cloud service account for a profile.
     ///
-    /// The key is read from the file given with --key-file (or asked for) or from stdin with
-    /// --key-stdin, validated (type service_account, client_email, RSA private key,
+    /// The key is read from the file given with --key-file or from stdin with --key-stdin.
+    /// Without them, in a terminal, login asks whether you already have a key file; if not,
+    /// it walks you through the setup step by step (Google Cloud project, APIs, service
+    /// account, JSON key, Play Console invitation), opening each page in the browser, finds
+    /// the downloaded key and checks it, offering to check again while the Play Console
+    /// permissions apply. --silent asks nothing, opens nothing and prints only errors. The
+    /// key is validated (type service_account, client_email, RSA private key,
     /// token_uri on oauth2.googleapis.com), checked by getting an access token and calling
     /// GET /v1beta1/apps:search of the Play Developer Reporting API unless --no-verify, and
     /// saved in the system keychain. The key itself is never written to profiles.toml or
@@ -71,6 +83,13 @@ pub struct LoginArgs {
     /// Store the key without getting a token and calling the API.
     #[arg(long)]
     pub no_verify: bool,
+    /// Do not open links in a browser during the step-by-step setup; only print them.
+    #[arg(long)]
+    pub no_browser: bool,
+    /// Silent mode for scripts and agents: no questions, no browser, no step-by-step setup
+    /// and no output except errors. Needs --key-file or --key-stdin.
+    #[arg(long)]
+    pub silent: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -109,10 +128,15 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<()> {
             } else {
                 match &args.key_file {
                     Some(path) => KeySource::File(path),
-                    None => KeySource::Ask,
+                    None => KeySource::Ask(GuideOptions::current(decide(
+                        args.no_browser,
+                        &BrowserEnv::current(),
+                    ))),
                 }
             };
-            login(&store, &repo, verifier.as_ref(), &mut ui, &args, source).await
+            let mut silent = SilentUi;
+            let ui: &mut dyn Ui = if args.silent { &mut silent } else { &mut ui };
+            login(&store, &repo, verifier.as_ref(), ui, &args, source).await
         }
         AuthCommand::Status(args) => {
             let verifier = args.check.then(ApiVerifier::new).transpose()?;
@@ -367,6 +391,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::browser::{BrowserDecision, SkipReason};
     use crate::profiles::DEFAULT_PROFILE;
     use crate::testing::{generated_key, generated_key_json};
     use crate::ui::testing::ScriptedUi;
@@ -389,7 +414,17 @@ mod tests {
             packages: Vec::new(),
             reports_bucket: None,
             no_verify: false,
+            no_browser: false,
+            silent: false,
         }
+    }
+
+    /// Ключ не задан: спросить в терминале (без браузера и папки загрузок).
+    fn ask<'a>() -> KeySource<'a> {
+        KeySource::Ask(GuideOptions {
+            browser: BrowserDecision::Skip(SkipReason::Flag),
+            downloads: None,
+        })
     }
 
     fn status_args(profile: &str, check: bool, json: bool) -> StatusArgs {
@@ -613,23 +648,24 @@ mod tests {
         );
         assert_eq!(s.store.get("stdin").unwrap().expose_json(), text);
 
-        // В терминале путь спрашивается; удалить файл — да.
+        // В терминале: файл ключа уже есть — да, путь, удалить файл — да.
         let (key_file, _) = s.key_file("asked.json", "test-project");
         let quoted = format!("'{}'", key_file.display());
-        let mut ui = ScriptedUi::answering(&[&quoted, "y"]);
+        let mut ui = ScriptedUi::answering(&["y", &quoted, "y"]);
         login(
             &s.store,
             &s.repo,
             Some(&verifier()),
             &mut ui,
             &args(DEFAULT_PROFILE),
-            KeySource::Ask,
+            ask(),
         )
         .await
         .unwrap();
-        assert_eq!(ui.questions.len(), 2, "{:?}", ui.questions);
-        assert!(ui.questions[0].contains("Path to the JSON key file"));
-        assert!(ui.questions[1].contains("Delete the key file"));
+        assert_eq!(ui.questions.len(), 3, "{:?}", ui.questions);
+        assert!(ui.questions[0].contains("Do you already have the JSON key file"));
+        assert!(ui.questions[1].contains("Path to the JSON key file"));
+        assert!(ui.questions[2].contains("Delete the key file"));
         assert!(!key_file.exists());
 
         // Повторный вход: ключ заменяется, пакеты из профиля сохраняются, файл оставлен.
@@ -672,6 +708,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guided_login_stores_the_checked_key() {
+        let s = setup();
+        let (key_file, text) = s.key_file("guided.json", "test-project");
+        let path = key_file.display().to_string();
+        // Ключа нет — мастер: проект пропущен, шаги 2–5, путь, шаг 7; удалить файл — нет.
+        let mut ui = ScriptedUi::answering(&["n", "", "", "", "", "", &path, "", "n"]);
+        login(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut ui,
+            &args(DEFAULT_PROFILE),
+            ask(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.store.get(DEFAULT_PROFILE).unwrap().expose_json(), text);
+        let out = ui.text();
+        assert!(out.contains("Step 7 of 7"), "{out}");
+        // Мастер уже проверил ключ: второй проверки нет.
+        assert_eq!(out.matches("Key is valid").count(), 1, "{out}");
+        assert!(out.contains("Kept"), "{out}");
+        assert!(key_file.exists());
+
+        // Выход из мастера ничего не сохраняет.
+        let mut ui = ScriptedUi::answering(&["n", "q"]);
+        let err = login(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut ui,
+            &args("quit"),
+            ask(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("setup cancelled"), "{err:#}");
+        assert!(s.store.get("quit").is_err());
+        assert!(s.repo.get("quit").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn silent_login_asks_nothing() {
+        let s = setup();
+        let (key_file, text) = s.key_file("silent.json", "test-project");
+        let silent = LoginArgs {
+            silent: true,
+            ..args("silent")
+        };
+        login(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut SilentUi,
+            &silent,
+            KeySource::File(&key_file),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.store.get("silent").unwrap().expose_json(), text);
+        // Файл не трогается: вопроса об удалении нет.
+        assert!(key_file.exists());
+
+        // Без ключа — ошибка с подсказкой, а не вопрос или мастер.
+        let err = login(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut SilentUi,
+            &silent,
+            ask(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("pass --key-file"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn failures_store_nothing() {
         let s = setup();
         let (rejected_file, rejected_text) = s.key_file("rejected.json", "other-project");
@@ -702,11 +816,7 @@ mod tests {
                 KeySource::File(&missing),
                 "cannot open the key file",
             ),
-            (
-                args("ci"),
-                KeySource::Ask,
-                "pass --key-file <PATH> or --key-stdin",
-            ),
+            (args("ci"), ask(), "pass --key-file <PATH> or --key-stdin"),
             (
                 LoginArgs {
                     packages: vec!["not a package".into()],

@@ -1,10 +1,13 @@
 //! `play-console-mcp connect` — подключение сервера к MCP-клиенту одной командой.
 //!
-//! Сценарий: ключ профиля (сохранённый рабочий ключ используется как есть; иначе —
-//! подсказка, как создать сервисный аккаунт, страницы Google Cloud и Play Console в
-//! браузере, путь к JSON-ключу, проверка, ключ в системное хранилище) → настройки доступа в
+//! Сценарий: ключ профиля (сохранённый рабочий ключ используется как есть; иначе — путь к
+//! JSON-ключу или пошаговый мастер [`crate::guide`] со страницами Google Cloud и Play
+//! Console в браузере, проверка, ключ в системное хранилище) → настройки доступа в
 //! `profiles.toml` → запись сервера в конфигурацию клиента после подтверждения → в конце,
 //! один раз, предложение удалить исходный файл ключа.
+//!
+//! `--silent` — тихий режим: ни вопросов, ни браузера, ни вывода, кроме ошибок; запись в
+//! клиент — как с `--yes` (чужую запись без `--force` не заменяет).
 //!
 //! Ключ не проходит через агента и не попадает ни в аргументы, ни в конфигурацию клиента:
 //! клиент получает только команду `play-console-mcp serve --profile <профиль> ...`.
@@ -18,36 +21,24 @@ use play_console_api::auth::{AuthError, KeyStore, KeyringStore};
 use play_console_api::spec::{find_toolset, toolsets};
 
 use super::ProfileArg;
-use crate::browser::{BrowserDecision, BrowserEnv, SkipReason, decide};
+use crate::browser::{BrowserDecision, BrowserEnv, decide};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
     ClientKind, RegisterOptions, Registration, Scope, ServeFlags, ServerSpec, codex,
     default_server_name,
 };
+use crate::guide::{GuideOptions, PLAY_CONSOLE_USERS_URL, SERVICE_ACCOUNTS_URL};
 use crate::login::{KeySource, offer_to_delete_key_file, read_key_file, store_new_key};
 use crate::profiles::{ProfileRepo, ProfileSettings, validate_profile_name};
-use crate::ui::{TerminalUi, Ui};
+use crate::ui::{SilentUi, TerminalUi, Ui};
 use crate::verify::{ApiVerifier, KeyVerifier};
-
-/// Сервисные аккаунты проекта Google Cloud (IAM & Admin > Service accounts).
-pub const SERVICE_ACCOUNTS_URL: &str = "https://console.cloud.google.com/iam-admin/serviceaccounts";
-
-/// Пользователи и разрешения Play Console: сюда приглашается сервисный аккаунт.
-pub const PLAY_CONSOLE_USERS_URL: &str = "https://play.google.com/console/users-and-permissions";
-
-/// Google Play Android Developer API в библиотеке API Google Cloud.
-pub const ANDROID_PUBLISHER_API_URL: &str =
-    "https://console.cloud.google.com/apis/library/androidpublisher.googleapis.com";
-
-/// Google Play Developer Reporting API в библиотеке API Google Cloud.
-pub const REPORTING_API_URL: &str =
-    "https://console.cloud.google.com/apis/library/playdeveloperreporting.googleapis.com";
 
 const CONNECT_HELP: &str = "\
 The server reads the JSON key of a Google Cloud service account from the system keychain by \
-profile name. If the profile has no working key yet, connect explains how to create a service \
-account and invite it to Play Console, opens the Google Cloud service accounts page and the \
-Play Console users page, and asks for the path to the JSON key file. The key is checked by \
+profile name. If the profile has no working key yet, connect asks whether you already have the \
+JSON key file; if not, it walks you through the setup step by step (Google Cloud project, APIs, \
+service account, JSON key, Play Console invitation), opening each page in the browser, and \
+finds the downloaded key. The key is checked by \
 getting an access token and calling GET /v1beta1/apps:search of the Play Developer Reporting \
 API, and is stored only in the keychain. If the profile already has a working key (for \
 example, after `auth login`), it is reused: re-running connect only changes the settings and \
@@ -70,7 +61,11 @@ runs another server or another profile is replaced only after an explicit answer
 --force. --dry-run shows what would change and changes nothing.
 
 Links open in the default browser; over SSH, without a graphical session or with --no-browser \
-they are only printed.";
+they are only printed.
+
+--silent is for scripts and agents: no questions, no browser, no step-by-step setup and no \
+output except errors. It implies --yes (an entry of another server is still replaced only with \
+--force) and needs --key-file unless the profile already has a working key.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = CONNECT_HELP)]
@@ -131,12 +126,16 @@ pub struct ConnectArgs {
     /// Do not open links in a browser; only print them.
     #[arg(long)]
     pub no_browser: bool,
+    /// Silent mode for scripts and agents: no questions, no browser and no output except
+    /// errors. Implies --yes; needs --key-file unless the profile has a working key.
+    #[arg(long, conflicts_with = "dry_run")]
+    pub silent: bool,
 }
 
 impl ConnectArgs {
     fn register_options(&self) -> RegisterOptions {
         RegisterOptions {
-            yes: self.yes,
+            yes: self.yes || self.silent,
             force: self.force,
             dry_run: self.dry_run,
         }
@@ -150,15 +149,22 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         ClientKind::ClaudeCode => PathBuf::new(),
     };
     let verifier = (!args.no_verify).then(ApiVerifier::new).transpose()?;
+    let (mut terminal, mut silent) = (TerminalUi, SilentUi);
+    let ui: &mut dyn Ui = if args.silent {
+        &mut silent
+    } else {
+        &mut terminal
+    };
     let mut env = ConnectEnv {
         store: &KeyringStore,
         repo: &ProfileRepo::open_default()?,
         verifier: verifier.as_ref(),
         runner: &mut SystemRunner,
-        ui: &mut TerminalUi,
+        ui,
         exe,
         codex_home,
-        browser: decide(args.no_browser, &BrowserEnv::current()),
+        browser: decide(args.no_browser || args.silent, &BrowserEnv::current()),
+        downloads: dirs::download_dir(),
     };
     connect(&mut env, &args).await
 }
@@ -175,6 +181,8 @@ pub struct ConnectEnv<'a, V> {
     pub codex_home: PathBuf,
     /// Открывать ли ссылки в браузере (решается в `run` по флагу и окружению).
     pub browser: BrowserDecision,
+    /// Папка загрузок, где мастер ищет скачанный ключ.
+    pub downloads: Option<PathBuf>,
 }
 
 /// Наборы инструментов из флага: без пустых и повторов, только известные.
@@ -413,11 +421,14 @@ async fn profile_key<V: KeyVerifier>(
                 bail!(
                     "profile `{profile}` has no working service account key; pass --key-file \
                      <service-account.json> (create a service account at {SERVICE_ACCOUNTS_URL} \
-                     and invite it at {PLAY_CONSOLE_USERS_URL})"
+                     and invite it at {PLAY_CONSOLE_USERS_URL}), or run connect in a terminal \
+                     without --silent for a step-by-step setup"
                 );
             }
-            show_key_instructions(env.ui, env.browser);
-            KeySource::Ask
+            KeySource::Ask(GuideOptions {
+                browser: env.browser,
+                downloads: env.downloads.clone(),
+            })
         }
     };
     let new_key = store_new_key(env.store, env.verifier, env.ui, profile, source).await?;
@@ -462,53 +473,6 @@ async fn dry_run_key<V: KeyVerifier>(
     Ok(())
 }
 
-/// Подсказка, как создать сервисный аккаунт и пригласить его в Play Console, и ссылки на
-/// нужные страницы (в браузере, если можно).
-fn show_key_instructions(ui: &mut dyn Ui, browser: BrowserDecision) {
-    ui.say(&format!(
-        "The profile needs the JSON key of a Google Cloud service account invited to Play \
-         Console:\n  \
-         1. In the Google Cloud console, pick or create a project and enable the Google Play \
-         Android Developer API and the Google Play Developer Reporting API:\n       \
-         {ANDROID_PUBLISHER_API_URL}\n       \
-         {REPORTING_API_URL}\n  \
-         2. Create a service account (it needs no Google Cloud roles) at\n       \
-         {SERVICE_ACCOUNTS_URL}\n     \
-         open it and choose Keys > Add key > Create new key > JSON. Google Cloud lets you \
-         download the key only once; keep a backup. If key creation is disabled by an \
-         organization policy, ask your Google Cloud administrator.\n  \
-         3. In Play Console, open Users and permissions > Invite new users, enter the email of \
-         the service account and grant it access to the apps (View app information for \
-         read-only tools; release and store presence permissions for changes):\n       \
-         {PLAY_CONSOLE_USERS_URL}\n     \
-         New permissions can take a while to apply."
-    ));
-    match browser {
-        BrowserDecision::Open => {
-            let mut failed = None;
-            for url in [SERVICE_ACCOUNTS_URL, PLAY_CONSOLE_USERS_URL] {
-                if let Err(err) = ui.open_url(url) {
-                    failed = Some(err);
-                    break;
-                }
-            }
-            match failed {
-                None => ui.say("Opened the Google Cloud and Play Console pages in your browser."),
-                Some(err) => ui.say(&format!(
-                    "Could not open a browser ({err}); open the links above yourself."
-                )),
-            }
-        }
-        BrowserDecision::Skip(SkipReason::Ssh) => {
-            ui.say("SSH session: open the links above in a browser on your computer.");
-        }
-        BrowserDecision::Skip(SkipReason::NoDisplay) => {
-            ui.say("No graphical session: open the links above in a browser.");
-        }
-        BrowserDecision::Skip(SkipReason::Flag) => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -517,10 +481,15 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::browser::SkipReason;
     use crate::clients::TEST_EXE;
     use crate::clients::claude::testing::{FakeRunner, exists, get_output};
+    use crate::guide::{
+        ANDROID_PUBLISHER_API_URL, PROJECTS_URL, REPORTING_API_URL, SERVICE_ACCOUNT_CREATE_URL,
+    };
     use crate::profiles::DEFAULT_PROFILE;
     use crate::testing::{generated_key, generated_key_json};
+    use crate::ui::SilentUi;
     use crate::ui::testing::ScriptedUi;
     use crate::verify::testing::FakeVerifier;
 
@@ -592,6 +561,7 @@ mod tests {
                 exe: PathBuf::from(TEST_EXE),
                 codex_home: self.codex_home.clone(),
                 browser: self.browser,
+                downloads: None,
             };
             connect(&mut env, args).await
         }
@@ -624,7 +594,16 @@ mod tests {
             dry_run: false,
             no_verify: false,
             no_browser: false,
+            silent: false,
         }
+    }
+
+    /// Ответы мастера: ключа нет, проект и шаги 2–5 пропущены, путь к ключу, шаг 7.
+    fn guide_answers(key_file: &Path) -> Vec<String> {
+        let mut answers: Vec<String> = ["n", "", "", "", "", ""].map(String::from).to_vec();
+        answers.push(key_file.display().to_string());
+        answers.push(String::new());
+        answers
     }
 
     /// Аргументы `serve` в TOML-записи Codex.
@@ -654,9 +633,11 @@ mod tests {
         let mut fx = Fixture::new();
         fx.browser = BrowserDecision::Open;
         let (key_file, text) = fx.key_file("service-account.json", PROJECT);
-        let quoted = format!("'{}'", key_file.display());
-        // Путь к ключу, запись конфига — да, удалить файл — нет.
-        fx.answers(&[&quoted, "y", "n"]);
+        // Мастер, запись конфига — да, удалить файл — нет.
+        let mut answers = guide_answers(&key_file);
+        answers.extend(["y".to_owned(), "n".to_owned()]);
+        let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+        fx.answers(&answers);
         let builds = fx.dir.path().join("builds");
         fs::create_dir(&builds).unwrap();
         let mut args = args(ClientKind::Codex);
@@ -666,7 +647,17 @@ mod tests {
 
         fx.connect(&args).await.unwrap();
 
-        assert_eq!(fx.ui.opened, [SERVICE_ACCOUNTS_URL, PLAY_CONSOLE_USERS_URL]);
+        assert_eq!(
+            fx.ui.opened,
+            [
+                PROJECTS_URL,
+                ANDROID_PUBLISHER_API_URL,
+                REPORTING_API_URL,
+                SERVICE_ACCOUNT_CREATE_URL,
+                SERVICE_ACCOUNTS_URL,
+                PLAY_CONSOLE_USERS_URL
+            ]
+        );
         assert_eq!(
             fx.store.get(DEFAULT_PROFILE).unwrap(),
             generated_key(PROJECT)
@@ -696,8 +687,9 @@ mod tests {
             ])),
             "{config}"
         );
-        assert_eq!(fx.ui.questions.len(), 3, "{:?}", fx.ui.questions);
-        assert!(fx.ui.questions[2].contains("Delete the key file"));
+        assert_eq!(fx.ui.questions.len(), 10, "{:?}", fx.ui.questions);
+        assert!(fx.ui.questions[8].contains("Write the Codex config"));
+        assert!(fx.ui.questions[9].contains("Delete the key file"));
         assert!(key_file.exists());
         let output = fx.ui.text();
         assert!(output.contains("Invite new users"), "{output}");
@@ -758,7 +750,7 @@ mod tests {
         // Сохранённый ключ проверка не пропускает.
         let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, "revoked-project");
         let (key_file, _) = fx.key_file("service-account.json", PROJECT);
-        fx.answers(&[&key_file.display().to_string(), "y", ""]);
+        fx.answers(&["y", &key_file.display().to_string(), "y", ""]);
         fx.connect(&args(ClientKind::Codex)).await.unwrap();
         let text = fx.ui.text();
         assert!(text.contains("does not work"), "{text}");
@@ -922,7 +914,10 @@ mod tests {
         let mut fx = Fixture::new();
         fx.browser = BrowserDecision::Skip(SkipReason::Ssh);
         let (key_file, _) = fx.key_file("service-account.json", PROJECT);
-        fx.answers(&[&key_file.display().to_string(), "n"]);
+        let mut answers = guide_answers(&key_file);
+        answers.push("n".to_owned());
+        let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+        fx.answers(&answers);
         let mut args = args(ClientKind::Codex);
         args.yes = true;
         fx.connect(&args).await.unwrap();
@@ -938,7 +933,10 @@ mod tests {
         let mut fx = Fixture::new();
         fx.browser = BrowserDecision::Open;
         let (key_file, _) = fx.key_file("service-account.json", PROJECT);
-        fx.answers(&[&key_file.display().to_string(), "n"]);
+        let mut answers = guide_answers(&key_file);
+        answers.push("n".to_owned());
+        let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+        fx.answers(&answers);
         fx.ui.open_fails = true;
         let mut args = args(ClientKind::Codex);
         args.yes = true;
@@ -946,6 +944,56 @@ mod tests {
         let text = fx.ui.text();
         assert!(text.contains("Could not open a browser"), "{text}");
         assert!(fx.store.contains(DEFAULT_PROFILE).unwrap());
+    }
+
+    #[tokio::test]
+    async fn silent_mode_asks_nothing_and_writes_the_config() {
+        // Без рабочего ключа — ошибка с подсказкой, ничего не записано.
+        let mut fx = Fixture::new();
+        let mut silent = args(ClientKind::Codex);
+        silent.silent = true;
+        let mut ui = SilentUi;
+        let err = {
+            let mut env = ConnectEnv {
+                store: &fx.store,
+                repo: &fx.repo,
+                verifier: Some(&fx.verifier),
+                runner: &mut fx.runner,
+                ui: &mut ui,
+                exe: PathBuf::from(TEST_EXE),
+                codex_home: fx.codex_home.clone(),
+                browser: BrowserDecision::Skip(SkipReason::Flag),
+                downloads: None,
+            };
+            connect(&mut env, &silent).await.unwrap_err().to_string()
+        };
+        assert!(err.contains("--key-file"), "{err}");
+        assert!(err.contains("without --silent"), "{err}");
+        assert!(fx.codex_config().is_none());
+
+        // С ключом из файла: конфиг записан без вопросов (как с --yes), файл не тронут.
+        let (key_file, _) = fx.key_file("service-account.json", PROJECT);
+        let silent = with_key_file(silent, &key_file);
+        assert!(silent.register_options().yes);
+        let mut env = ConnectEnv {
+            store: &fx.store,
+            repo: &fx.repo,
+            verifier: Some(&fx.verifier),
+            runner: &mut fx.runner,
+            ui: &mut ui,
+            exe: PathBuf::from(TEST_EXE),
+            codex_home: fx.codex_home.clone(),
+            browser: BrowserDecision::Skip(SkipReason::Flag),
+            downloads: None,
+        };
+        connect(&mut env, &silent).await.unwrap();
+        assert!(
+            fx.codex_config()
+                .unwrap()
+                .contains("[mcp_servers.play-console]")
+        );
+        assert!(fx.store.contains(DEFAULT_PROFILE).unwrap());
+        assert!(key_file.exists());
     }
 
     #[tokio::test]

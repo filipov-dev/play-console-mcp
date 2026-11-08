@@ -5,6 +5,10 @@
 //! `token_uri`, приватный ключ RSA), по умолчанию — пробным получением токена и запросом к
 //! API, и только после этого сохраняется в системном хранилище.
 //!
+//! Без флага ключа в терминале команда спрашивает, есть ли уже файл ключа: если есть —
+//! путь к нему, если нет — запускает пошаговый мастер ([`crate::guide`]). Без терминала
+//! (CI, скрипты, `--silent`) вопросов нет: нужен `--key-file` или `--key-stdin`.
+//!
 //! Удалить исходный файл предлагает вызывающая команда ([`offer_to_delete_key_file`]),
 //! один раз и в самом конце: так вопрос не повторяется, если команда делает несколько шагов.
 
@@ -18,6 +22,7 @@ use play_console_api::auth::{KEYRING_SERVICE, KeyStore};
 use play_console_api::key::MAX_KEY_FILE_BYTES;
 use zeroize::Zeroizing;
 
+use crate::guide::{self, GuideOptions};
 use crate::ui::Ui;
 use crate::verify::KeyVerifier;
 
@@ -27,8 +32,8 @@ pub enum KeySource<'a> {
     File(&'a Path),
     /// Поток (`--key-stdin`): stdin процесса или его подмена в тестах.
     Reader(&'a mut dyn Read),
-    /// Не задан: спросить путь в терминале.
-    Ask,
+    /// Не задан: в терминале спросить путь или провести по шагам мастера.
+    Ask(GuideOptions),
 }
 
 /// Новый ключ, сохранённый в системном хранилище.
@@ -86,24 +91,54 @@ pub fn read_key_file(path: &Path) -> anyhow::Result<ServiceAccountKey> {
     read_key(&mut file, &format!("`{display}`"))
 }
 
+/// Ключ, прочитанный из источника.
+struct ReadKey {
+    key: ServiceAccountKey,
+    /// Исходный файл, если ключ пришёл из файла.
+    file: Option<PathBuf>,
+    /// Ключ уже проверен (мастером): повторная проверка не нужна.
+    checked: bool,
+}
+
 /// Читает ключ из источника; для файла возвращает и его путь.
-fn read_from_source(
+async fn read_from_source<V: KeyVerifier>(
     ui: &mut dyn Ui,
+    verifier: Option<&V>,
     source: KeySource<'_>,
-) -> anyhow::Result<(ServiceAccountKey, Option<PathBuf>)> {
+) -> anyhow::Result<ReadKey> {
+    let unchecked = |key, file| ReadKey {
+        key,
+        file,
+        checked: false,
+    };
     match source {
-        KeySource::File(path) => Ok((read_key_file(path)?, Some(path.to_path_buf()))),
-        KeySource::Reader(reader) => Ok((read_key(reader, "stdin")?, None)),
-        KeySource::Ask => {
+        KeySource::File(path) => Ok(unchecked(read_key_file(path)?, Some(path.to_path_buf()))),
+        KeySource::Reader(reader) => Ok(unchecked(read_key(reader, "stdin")?, None)),
+        KeySource::Ask(options) => {
             if !ui.is_interactive() {
                 bail!("no key given; pass --key-file <PATH> or --key-stdin");
             }
-            let answer = ui
-                .ask("Path to the JSON key file of the service account: ")
-                .context("failed to read the key file path; pass --key-file <PATH>")?;
-            let path = parse_path_answer(&answer)
-                .context("no key file given; pass --key-file <PATH> or --key-stdin")?;
-            Ok((read_key_file(&path)?, Some(path)))
+            let have_key = ui
+                .confirm(
+                    "Do you already have the JSON key file of a Google Cloud service account \
+                     invited to Play Console? (No starts a step-by-step setup.)",
+                    false,
+                )
+                .context("failed to read the answer; pass --key-file <PATH>")?;
+            if have_key {
+                let answer = ui
+                    .ask("Path to the JSON key file of the service account: ")
+                    .context("failed to read the key file path; pass --key-file <PATH>")?;
+                let path = parse_path_answer(&answer)
+                    .context("no key file given; pass --key-file <PATH> or --key-stdin")?;
+                return Ok(unchecked(read_key_file(&path)?, Some(path)));
+            }
+            let guided = guide::run(ui, &options, verifier).await?;
+            Ok(ReadKey {
+                key: guided.key,
+                file: Some(guided.file),
+                checked: guided.checked,
+            })
         }
     }
 }
@@ -117,7 +152,7 @@ pub async fn store_new_key<V: KeyVerifier>(
     profile: &str,
     source: KeySource<'_>,
 ) -> anyhow::Result<NewKey> {
-    let (key, file) = read_from_source(ui, source)?;
+    let ReadKey { key, file, checked } = read_from_source(ui, verifier, source).await?;
     ui.say(&format!(
         "Service account: {} (project {}).",
         key.client_email().masked(),
@@ -125,6 +160,8 @@ pub async fn store_new_key<V: KeyVerifier>(
     ));
 
     match verifier {
+        // Мастер уже проверил ключ (с повторами) и сообщил результат.
+        Some(_) if checked => {}
         Some(verifier) => {
             let outcome = verifier.check(&key).await.map_err(|err| {
                 anyhow::anyhow!(

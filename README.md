@@ -31,7 +31,7 @@ brew install filipov-dev/tap/play-console-mcp
 
 ## Быстрый старт
 
-1. Подготовьте сервисный аккаунт (один раз, подробно — в [docs/service-account.md](docs/service-account.md)):
+1. Подготовьте сервисный аккаунт (один раз, подробно — в [docs/service-account.md](docs/service-account.md)). Этот пункт можно пропустить: `connect` проведёт по нему сам.
    - в Google Cloud выберите или создайте проект и включите **Google Play Android Developer API** и **Google Play Developer Reporting API**;
    - создайте сервисный аккаунт (роли Google Cloud ему не нужны) и JSON-ключ к нему;
    - в Play Console откройте Users and permissions → Invite new users, укажите адрес сервисного аккаунта и выдайте права на нужные приложения.
@@ -43,7 +43,7 @@ brew install filipov-dev/tap/play-console-mcp
    play-console-mcp connect codex
    ```
 
-   `connect` спросит путь к JSON-ключу, проверит его запросом к Play Developer Reporting API, сохранит в системное хранилище и после подтверждения зарегистрирует сервер `play-console`. Перезапустите клиент.
+   Если ключа ещё нет, `connect` проведёт по шагам: сам откроет нужные страницы Google Cloud и Play Console, найдёт скачанный ключ в папке загрузок, проверит его запросом к Play Developer Reporting API, сохранит в системное хранилище и после подтверждения зарегистрирует сервер `play-console`. Перезапустите клиент. Для скриптов и агентов — `--silent`: без вопросов, браузера и вывода, кроме ошибок.
 
 3. Попросите агента, например: «Покажи мои приложения в Google Play и что сейчас раскатывается в production».
 

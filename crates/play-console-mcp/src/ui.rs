@@ -77,6 +77,43 @@ impl Ui for TerminalUi {
     }
 }
 
+/// Тихий режим (`--silent`): ничего не выводит, ничего не спрашивает и не открывает
+/// браузер. Команда ведёт себя как без терминала, ошибки печатает `main` в stderr.
+#[derive(Debug, Default)]
+pub struct SilentUi;
+
+impl SilentUi {
+    fn no_questions() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--silent: no questions are asked",
+        )
+    }
+}
+
+impl Ui for SilentUi {
+    fn say(&mut self, _line: &str) {}
+
+    fn ask(&mut self, _prompt: &str) -> io::Result<String> {
+        Err(Self::no_questions())
+    }
+
+    fn confirm(&mut self, _question: &str, _default: bool) -> io::Result<bool> {
+        Err(Self::no_questions())
+    }
+
+    fn is_interactive(&self) -> bool {
+        false
+    }
+
+    fn open_url(&mut self, _url: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--silent: the browser is not opened",
+        ))
+    }
+}
+
 #[cfg(test)]
 pub mod testing {
     use std::collections::VecDeque;
@@ -149,6 +186,16 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_ui_says_nothing_and_asks_nothing() {
+        let mut ui = SilentUi;
+        ui.say("hello");
+        assert!(!ui.is_interactive());
+        assert!(ui.ask("path?").is_err());
+        assert!(ui.confirm("ok?", true).is_err());
+        assert!(ui.open_url("https://example.com").is_err());
+    }
 
     #[test]
     fn yes_no_answers() {
