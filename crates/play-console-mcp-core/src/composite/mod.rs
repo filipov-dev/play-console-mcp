@@ -34,6 +34,7 @@ pub mod app_overview;
 pub mod bundle_upload;
 pub mod common;
 pub mod edits;
+pub mod firebase_release;
 pub mod image_sync;
 pub mod internal_share;
 mod listing;
@@ -176,6 +177,7 @@ pub fn all() -> Vec<CompositeTool> {
     tools.extend(listing_export::tools());
     tools.extend(listing_apply::tools());
     tools.extend(image_sync::tools());
+    tools.extend(firebase_release::tools());
     tools
 }
 
@@ -264,6 +266,7 @@ pub mod testing {
         let config = ClientConfig {
             services: ServiceHosts::all_at(base_url)?,
             tokens: Some(Arc::new(StaticToken::new("test-access-token"))),
+            service_tokens: Default::default(),
             timeout: Duration::from_secs(10),
             max_response_bytes: 1024 * 1024,
             retry: RetryPolicy {

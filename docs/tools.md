@@ -1,6 +1,6 @@
 # MCP-инструменты
 
-Каждая операция API Google Play из встроенных снимков discovery-документов Google — отдельный MCP-инструмент: Google Play Developer API (`androidpublisher` v3), Play Developer Reporting API (`playdeveloperreporting` v1beta1), Play Games Services Configuration и Management, Play Custom App Publishing. Поверх операций есть одиннадцать [составных инструментов](#составные-инструменты), которые выполняют многошаговые сценарии за один вызов, и восемь [промптов](#промпты). Всегда доступны `api_search` и `api_request`.
+Каждая операция API Google Play из встроенных снимков discovery-документов Google — отдельный MCP-инструмент: Google Play Developer API (`androidpublisher` v3), Play Developer Reporting API (`playdeveloperreporting` v1beta1), Play Games Services Configuration и Management, Play Custom App Publishing, Firebase App Distribution (`firebaseappdistribution` v1). Поверх операций есть двенадцать [составных инструментов](#составные-инструменты), которые выполняют многошаговые сценарии за один вызов, и восемь [промптов](#промпты). Всегда доступны `api_search` и `api_request`.
 
 Какие инструменты видит агент, задают уровень доступа (`--allow-write`, `--allow-destructive`) и наборы (`--toolsets`) сервера. Со значениями по умолчанию — только чтение и четыре набора — это 45 инструментов (включая `api_search` и `api_request`); с `--allow-write` — 64, с `--allow-destructive` — 72. Со всеми наборами (`--toolsets all`): 87, 134 и 203. С динамическими наборами (по умолчанию после `connect`) при запуске их пять. Посмотреть список для своих настроек: `play-console-mcp tools list` с теми же флагами или `play-console-mcp serve --status`.
 
@@ -35,6 +35,8 @@
 | Новое приватное приложение Managed Google Play (удалить его нельзя) | `create_account_custom_app` |
 | Отправка приложения стороннего магазина на проверку и его статус | `update_hosted_app`, `update_hosted_app_publish_status` |
 | Сброс прогресса всех игроков (только черновые элементы) | `reset_draft_achievements`, `reset_all_draft_events`, `reset_draft_leaderboard_scores` и др. |
+| Firebase App Distribution: письма тестировщикам о релизе и приглашения новым | `distribute_firebase_release`; `testers` и `groups` у `firebase_release_upload` |
+| Firebase App Distribution: удаление тестировщиков из проекта и релизов вместе со сборками | `remove_firebase_testers`, `batch_delete_firebase_releases` |
 
 Исключения в обратную сторону:
 
@@ -63,7 +65,8 @@
 | `reports` | 1 | 0 | 0 | | Отчёты из бакета Cloud Storage кабинета: доходы, продажи, статистика и другие месячные отчёты; `report_download`. |
 | `games` | 5 | 6 | 11 | | Play Games Services: конфигурации достижений и таблиц лидеров, сброс черновых достижений, событий и результатов, скрытые игроки. |
 | `app-stores` | 2 | 4 | 2 | | Зарегистрированные сторонние магазины приложений: размещённые приложения, их APK, изображения и декларации, статус публикации, последние просмотры и обновления в каталоге. |
-| **итого** | **85** | **47** | **69** | | |
+| `firebase-distribution` | 10 | 8 | 5 | | Firebase App Distribution — тестовые сборки мимо Google Play, в проекте Firebase: релизы, заметки к ним и рассылка тестировщикам и группам, тестировщики, группы, операции загрузки, отзывы тестировщиков, состояние связи AAB с Google Play; `firebase_release_upload`. |
+| **итого** | **95** | **55** | **74** | | |
 
 Числа включают составные инструменты и инструменты загрузки и скачивания файлов и соответствуют выводу `play-console-mcp toolsets` для этой версии; при обновлении снимков они меняются. `api_search` и `api_request` не входят ни в один набор.
 
@@ -104,7 +107,8 @@
 Своего инструмента нет у двух видов операций:
 
 - устаревших (`deprecated` в discovery и явный список: например, `subscriptions.archive`, `purchases.subscriptions.cancel` и `defer` — у них есть замены `deactivate_base_plan`, `cancel_subscription_purchase_v2`, `defer_subscription_purchase_v2`);
-- сброса данных текущего игрока в Play Games Services (`achievements.reset` и т. п.): сервисный аккаунт — не игрок; для тестовых данных есть сброс черновых элементов для всех игроков.
+- сброса данных текущего игрока в Play Games Services (`achievements.reset` и т. п.): сервисный аккаунт — не игрок; для тестовых данных есть сброс черновых элементов для всех игроков;
+- загрузки сборки в Firebase App Distribution (`media.upload`, её заменяет `firebase_release_upload`) и общих методов длительных операций Firebase (`operations.list`, `cancel`, `delete`): загрузку проверяют `get_firebase_release_operation` и `wait_firebase_release_operation`.
 
 `api_search` находит и их: результат говорит, чем заменить операцию, а вызвать её можно через `api_request`.
 
@@ -136,7 +140,7 @@
 
 Операции, которые отдают файл (`supportsMediaDownload`), — `download_generated_apk` и `download_system_apk_variant` — требуют `save_to`: путь нового локального файла. Содержимое файла в ответ не попадает: только путь, размер и SHA-256.
 
-Файлы читаются и пишутся только в [разрешённых каталогах](security.md#локальные-файлы), существующие файлы не перезаписываются. Для частых сценариев удобнее составные инструменты: `bundle_upload` (сборка, mapping и символы, трек в одном edit), `internal_share`, `image_sync`, `apk_download`.
+Файлы читаются и пишутся только в [разрешённых каталогах](security.md#локальные-файлы), существующие файлы не перезаписываются. Для частых сценариев удобнее составные инструменты: `bundle_upload` (сборка, mapping и символы, трек в одном edit), `internal_share`, `image_sync`, `apk_download`, `firebase_release_upload` (сборка в Firebase App Distribution).
 
 ## api_search и api_request
 
@@ -174,6 +178,7 @@
 | [`listing_export`](#listing_export-listing_apply-и-image_sync) | `listing` | чтение | Страница в магазине — в каталог формата fastlane `supply`. |
 | [`listing_apply`](#listing_export-listing_apply-и-image_sync) | `listing` | запись (публикация — удаление) | Тексты из каталога — в Google Play, с предварительным просмотром разницы. |
 | [`image_sync`](#listing_export-listing_apply-и-image_sync) | `listing` | запись (публикация — удаление) | Скриншоты и графика из каталога — в Google Play. |
+| [`firebase_release_upload`](#firebase_release_upload) | `firebase-distribution` | запись (рассылка — удаление) | APK или AAB в Firebase App Distribution: релиз, заметки, рассылка тестировщикам и группам. |
 
 Аргументы ниже — в том виде, в каком их передаёт агент; обычно агент сам подбирает их по просьбе пользователя.
 
@@ -289,6 +294,24 @@ APK, которые Google Play собрал и подписал из загру
 {"mode": "list", "kind": "earnings"}
 ```
 
+### firebase_release_upload
+
+Тестовая сборка в [Firebase App Distribution](https://firebase.google.com/docs/app-distribution) за один вызов, без Firebase CLI и плагина Gradle. Это Firebase, а не Google Play: в Google Play ничего не публикуется.
+
+1. Для `.aab` сначала проверяется, что приложение Firebase связано с приложением в Google Play (`get_firebase_app_aab_info`): без связи Firebase не примет AAB, и инструмент говорит, что сделать.
+2. Файл передаётся потоком с диска (протокол raw, как у Firebase CLI), адрес загрузки в ответ не попадает.
+3. Инструмент ждёт, пока Firebase обработает сборку (`wait_seconds`, по умолчанию 300, до 1800). Если не дождался — возвращает имя операции: проверить её можно `get_firebase_release_operation` или `wait_firebase_release_operation`.
+4. Заметки к релизу (`release_notes`) задаются у созданного релиза.
+5. Рассылка тестировщикам (`testers`, адреса почты) и группам (`groups`, алиасы групп) — только на сервере с `--allow-destructive`: Firebase отправляет письма живым людям (приглашения новым тестировщикам, письмо о новом релизе остальным). На других уровнях сборка загружается и заметки задаются, а в ответе `distribution.distributed: false` с объяснением; разослать релиз потом можно `distribute_firebase_release` или в консоли Firebase.
+
+- Аргументы: `app` (обязателен) — ID приложения Firebase вида `1:1234567890:android:0a1b2c3d4e5f67890` (консоль Firebase → Project settings → Your apps) или имя ресурса `projects/1234567890/apps/<ID>`; `file` (обязателен) — `.apk` или `.aab`; `release_notes`, `testers`, `groups` (вместе не больше 999), `wait_seconds`.
+- Ответ: результат загрузки (`RELEASE_CREATED`, `RELEASE_UPDATED` или `RELEASE_UNMODIFIED`, если такая сборка уже была), релиз (имя, версии, `testingUri`, `firebaseConsoleUri`), размер и SHA-256 файла, что задано и кому разослано. Подписанная ссылка на скачивание сборки (`binaryDownloadUri`) не возвращается.
+- Права и токены — [Firebase App Distribution](service-account.md#firebase-app-distribution).
+
+```json
+{"app": "1:1234567890:android:0a1b2c3d4e5f67890", "file": "app/build/outputs/apk/release/app-release.apk", "release_notes": "Новый экран оплаты", "groups": ["qa"]}
+```
+
 ### listing_export, listing_apply и image_sync
 
 Работа со страницей приложения в Google Play через локальный каталог в формате fastlane `supply` (`metadata/android`): выгрузить, отредактировать (вручную или агентом), посмотреть разницу и применить.
@@ -377,6 +400,7 @@ pageSize = 10
 | Загрузить сборку на internal-трек | `bundle_upload` с `track: "internal"`, публикация — `commit_edit` (`--allow-destructive`) |
 | Поэтапная раскатка в production | промпт `staged_rollout`, `release_manage` (`promote`, `rollout`, `halt`, `complete`) |
 | Отдать сборку тестировщикам | `internal_share`, промпт `internal_testing` |
+| Сборка тестировщикам через Firebase App Distribution | `firebase_release_upload`, рассылка — `--allow-destructive` |
 | Стабильность после релиза | `vitals_summary`, промпт `vitals_regression`, `search_error_reports` |
 | Отредактировать описание и «Что нового» | `listing_export` → правка файлов → `listing_apply` |
 | Обновить скриншоты | `image_sync` |

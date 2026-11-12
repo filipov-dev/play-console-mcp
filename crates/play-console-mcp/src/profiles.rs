@@ -1,9 +1,17 @@
-//! Профили: настройки в `~/.config/play-console-mcp/profiles.toml`, JSON-ключ сервисного
-//! аккаунта — в системном хранилище под именем профиля.
+//! Профили: настройки в `~/.config/play-console-mcp/profiles.toml`, секреты — в системном
+//! хранилище под именем профиля.
 //!
-//! Один профиль — один сервисный аккаунт, приглашённый в кабинет разработчика Play Console.
+//! Один профиль — один способ входа в кабинет разработчика Play Console (`type`):
+//! - `service-account` (по умолчанию) — JSON-ключ сервисного аккаунта в системном хранилище;
+//! - `gcloud` — gcloud impersonation сервисного аккаунта: в хранилище ничего, в профиле
+//!   адрес сервисного аккаунта и путь к gcloud;
+//! - `oauth` — свой Google-аккаунт через OAuth-клиент пользователя: в хранилище OAuth-клиент
+//!   (client id и client secret), refresh token и выданные области, в профиле — только тип и
+//!   проект клиента.
+//!
 //! В файле профилей нет ключей и других секретов: только адрес сервисного аккаунта и
-//! проект (для `auth status`), пакеты и бакет отчётов по умолчанию и настройки доступа.
+//! проект (для `auth status`), путь к gcloud, пакеты и бакет отчётов по умолчанию и
+//! настройки доступа.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,6 +21,10 @@ use anyhow::{Context, bail};
 use play_console_api::ServiceAccountKey;
 use play_console_api::auth::{AuthError, KeyStore};
 use serde::{Deserialize, Serialize};
+
+use play_console_api::user_oauth::UserCredential;
+
+use crate::credentials::{Credentials, GcloudAccount};
 
 /// Переменная окружения, которая переопределяет каталог конфигурации (нужна для тестов).
 pub const CONFIG_DIR_ENV: &str = "PLAY_CONSOLE_MCP_CONFIG_DIR";
@@ -32,16 +44,64 @@ const MAX_PROFILE_LEN: usize = 64;
 /// Максимальная длина имени пакета Android.
 const MAX_PACKAGE_LEN: usize = 255;
 
+/// Способ входа профиля.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProfileKind {
+    /// JSON-ключ сервисного аккаунта в системном хранилище.
+    #[default]
+    ServiceAccount,
+    /// gcloud impersonation сервисного аккаунта.
+    Gcloud,
+    /// Свой Google-аккаунт через OAuth-клиент пользователя (секреты в хранилище).
+    Oauth,
+}
+
+impl ProfileKind {
+    pub fn is_service_account(&self) -> bool {
+        *self == Self::ServiceAccount
+    }
+
+    /// Значение `type` в `profiles.toml` и `auth status --json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ServiceAccount => "service-account",
+            Self::Gcloud => "gcloud",
+            Self::Oauth => "oauth",
+        }
+    }
+
+    /// Название для вывода пользователю.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::ServiceAccount => "service account key",
+            Self::Gcloud => "gcloud impersonation of a service account",
+            Self::Oauth => "your Google account through your own OAuth client",
+        }
+    }
+}
+
 /// Настройки профиля. Ключа здесь нет.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfileSettings {
-    /// Адрес сервисного аккаунта из ключа (`client_email`), для `auth status`.
+    /// Способ входа; для `service-account` не записывается (так файлы прежних версий
+    /// читаются и пишутся без изменений).
+    #[serde(
+        rename = "type",
+        skip_serializing_if = "ProfileKind::is_service_account"
+    )]
+    pub kind: ProfileKind,
+    /// Адрес сервисного аккаунта: из ключа (`client_email`, для `auth status`) или тот,
+    /// от имени которого gcloud выдаёт токены (профиль `gcloud`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_email: Option<String>,
     /// Проект Google Cloud сервисного аккаунта (`project_id`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Путь к gcloud (профиль `gcloud`); без него gcloud ищется в `PATH`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gcloud: Option<PathBuf>,
     /// Имена пакетов по умолчанию (`com.example.app`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
@@ -74,10 +134,49 @@ impl ProfileSettings {
         self
     }
 
-    /// Запоминает несекретные данные ключа: адрес сервисного аккаунта и проект.
+    /// Запоминает несекретные данные ключа: адрес сервисного аккаунта и проект. Профиль
+    /// становится профилем ключа сервисного аккаунта.
     pub fn remember_key(&mut self, key: &ServiceAccountKey) {
+        self.kind = ProfileKind::ServiceAccount;
         self.client_email = Some(key.client_email().as_str().to_owned());
         self.project_id = Some(key.project_id().as_str().to_owned());
+        self.gcloud = None;
+    }
+
+    /// Профиль gcloud impersonation: адрес сервисного аккаунта, проект и путь к gcloud.
+    pub fn remember_gcloud(&mut self, account: &GcloudAccount) {
+        self.kind = ProfileKind::Gcloud;
+        self.client_email = Some(account.service_account.clone());
+        self.project_id = account.project();
+        self.gcloud =
+            (account.gcloud != GcloudAccount::default_program()).then(|| account.gcloud.clone());
+    }
+
+    /// Профиль входа через OAuth-клиент: адреса сервисного аккаунта нет, проект — проект
+    /// OAuth-клиента. Секреты — в хранилище.
+    pub fn remember_oauth(&mut self, credential: &UserCredential) {
+        self.kind = ProfileKind::Oauth;
+        self.client_email = None;
+        self.project_id = credential.client().project_id().map(str::to_owned);
+        self.gcloud = None;
+    }
+
+    /// Настройки gcloud impersonation профиля `gcloud`.
+    pub fn gcloud_account(&self, profile: &str) -> anyhow::Result<GcloudAccount> {
+        let Some(service_account) = self.client_email.clone() else {
+            bail!(
+                "profile `{profile}` uses gcloud impersonation but names no service account; \
+                 run `play-console-mcp auth login --profile {profile} --impersonate \
+                 <SERVICE_ACCOUNT_EMAIL>`"
+            );
+        };
+        Ok(GcloudAccount {
+            service_account,
+            gcloud: self
+                .gcloud
+                .clone()
+                .unwrap_or_else(GcloudAccount::default_program),
+        })
     }
 }
 
@@ -207,7 +306,8 @@ impl ProfileRepo {
 /// Каталог конфигурации: `PLAY_CONSOLE_MCP_CONFIG_DIR`, иначе `~/.config/play-console-mcp`.
 ///
 /// На macOS тоже используется `~/.config`, а не `~/Library/Application Support`: так путь
-/// одинаков на macOS и Linux. На Linux учитывается `XDG_CONFIG_HOME`.
+/// одинаков на macOS и Linux. На Linux учитывается `XDG_CONFIG_HOME`, на Windows —
+/// `%APPDATA%\play-console-mcp` (перемещаемый профиль пользователя).
 pub fn config_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
         return Ok(PathBuf::from(dir));
@@ -235,7 +335,7 @@ pub fn validate_profile_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Профиль, готовый к работе: настройки и ключ сервисного аккаунта. `Debug` ключа скрыт
+/// Профиль, готовый к работе: настройки и учётные данные. `Debug` ключа скрыт
 /// (см. [`ServiceAccountKey`]).
 // Загрузку профиля целиком используют `serve` и `key exec`; `auth status` проверяет части
 // профиля по отдельности, чтобы показать каждую проблему.
@@ -243,11 +343,32 @@ pub fn validate_profile_name(name: &str) -> anyhow::Result<()> {
 pub struct Profile {
     // Настройки читает `serve`; `key exec` нужен только ключ.
     pub settings: ProfileSettings,
-    pub key: ServiceAccountKey,
+    pub credentials: Credentials,
 }
 
-/// Загружает профиль: настройки из `profiles.toml` (если есть) и ключ из системного
-/// хранилища. Отсутствие ключа — понятная пользователю ошибка с подсказкой.
+impl Profile {
+    /// JSON-ключ сервисного аккаунта профиля; у профилей без ключа — понятная ошибка.
+    pub fn service_account_key(&self, name: &str) -> anyhow::Result<&ServiceAccountKey> {
+        match &self.credentials {
+            Credentials::ServiceAccount(key) => Ok(key),
+            Credentials::Gcloud(account) => bail!(
+                "profile `{name}` uses gcloud impersonation of {} and has no service account \
+                 key to pass on. Run gcloud with the same impersonation instead (for example \
+                 `gcloud --impersonate-service-account=<EMAIL> ...`), or use a profile with a \
+                 JSON key (`play-console-mcp auth login --profile <name> --key-file <PATH>`)",
+                play_console_api::key::mask_email(&account.service_account)
+            ),
+            Credentials::OAuth(_) => bail!(
+                "profile `{name}` signs in with your Google account through an OAuth client and \
+                 has no service account key to pass on. Use a profile with a JSON key \
+                 (`play-console-mcp auth login --profile <name> --key-file <PATH>`)"
+            ),
+        }
+    }
+}
+
+/// Загружает профиль: настройки из `profiles.toml` (если есть) и учётные данные (ключ — из
+/// системного хранилища). Отсутствие ключа — понятная пользователю ошибка с подсказкой.
 pub fn load_profile_with(
     repo: &ProfileRepo,
     store: &dyn KeyStore,
@@ -255,18 +376,48 @@ pub fn load_profile_with(
 ) -> anyhow::Result<Profile> {
     validate_profile_name(name)?;
     let settings = repo.get(name)?.unwrap_or_default();
-    let key = match store.get(name) {
-        Ok(key) => key,
-        Err(err @ (AuthError::NotFound { .. } | AuthError::Corrupted { .. })) => {
+    if settings.kind == ProfileKind::Gcloud {
+        // В хранилище у такого профиля ничего нет: к нему не обращаемся.
+        let credentials = Credentials::Gcloud(settings.gcloud_account(name)?);
+        return Ok(Profile {
+            settings,
+            credentials,
+        });
+    }
+    let oauth = settings.kind == ProfileKind::Oauth;
+    let loaded = if oauth {
+        store.get_user(name).map(Credentials::OAuth)
+    } else {
+        store.get(name).map(Credentials::ServiceAccount)
+    };
+    let credentials = match loaded {
+        Ok(credentials) => credentials,
+        Err(AuthError::NotFound { .. }) if oauth => bail!(
+            "profile `{name}` has no saved Google sign-in in the system keychain; sign in with \
+             `play-console-mcp auth login --profile {name} --oauth-client <client_secret.json>`"
+        ),
+        Err(
+            err @ (AuthError::NotFound { .. }
+            | AuthError::Corrupted { .. }
+            | AuthError::OtherKind { .. }),
+        ) => {
             return Err(err.into());
         }
         Err(err) => {
-            return Err(anyhow::Error::new(err).context(format!(
-                "cannot load the service account key of profile `{name}`"
-            )));
+            let what = if oauth {
+                "the Google sign-in"
+            } else {
+                "the service account key"
+            };
+            return Err(
+                anyhow::Error::new(err).context(format!("cannot load {what} of profile `{name}`"))
+            );
         }
     };
-    Ok(Profile { settings, key })
+    Ok(Profile {
+        settings,
+        credentials,
+    })
 }
 
 #[cfg(test)]
@@ -274,12 +425,48 @@ mod tests {
     use play_console_api::auth::MemoryStore;
 
     use super::*;
-    use crate::testing::generated_key;
+    use crate::testing::{generated_key, user_credential};
+
+    #[test]
+    fn oauth_profiles_load_the_sign_in_from_the_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let store = MemoryStore::new();
+        let credential = user_credential(play_console_api::oauth::SCOPES);
+        let mut settings = ProfileSettings::default();
+        settings.remember_oauth(&credential);
+        repo.upsert("me", settings.clone()).unwrap();
+        let text = fs::read_to_string(repo.path()).unwrap();
+        assert!(text.contains("type = \"oauth\""), "{text}");
+        assert!(!text.contains("refresh"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("testclient"), "{text}");
+
+        let err = load_profile_with(&repo, &store, "me")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--oauth-client"), "{err}");
+
+        store.set_user("me", &credential).unwrap();
+        let profile = load_profile_with(&repo, &store, "me").unwrap();
+        assert!(matches!(&profile.credentials, Credentials::OAuth(c) if *c == credential));
+        assert!(profile.service_account_key("me").is_err());
+        assert_eq!(profile.settings.project_id.as_deref(), Some("test-project"));
+
+        // Профиль ключа, у которого в хранилище вход через OAuth-клиент, — понятная ошибка.
+        store.set_user("sa", &credential).unwrap();
+        let err = load_profile_with(&repo, &store, "sa")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("OAuth sign-in"), "{err}");
+    }
 
     fn sample() -> ProfileSettings {
         ProfileSettings {
+            kind: ProfileKind::ServiceAccount,
             client_email: Some("publisher@test-project.iam.gserviceaccount.com".into()),
             project_id: Some("test-project".into()),
+            gcloud: None,
             packages: vec!["com.example.app".into()],
             reports_bucket: Some("pubsite_prod_rev_0123456789".into()),
             client: Some("codex".into()),
@@ -391,7 +578,49 @@ mod tests {
         repo.upsert("codex", sample()).unwrap();
         let profile = load_profile_with(&repo, &store, "codex").unwrap();
         assert_eq!(profile.settings, sample());
-        assert_eq!(profile.key, key);
+        assert_eq!(profile.service_account_key("codex").unwrap(), &key);
         assert!(load_profile_with(&repo, &store, "bad name").is_err());
+    }
+
+    #[test]
+    fn gcloud_profiles_need_no_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let store = MemoryStore::new();
+        let account = GcloudAccount {
+            service_account: "publisher@test-project.iam.gserviceaccount.com".into(),
+            gcloud: PathBuf::from("/opt/google-cloud-sdk/bin/gcloud"),
+        };
+        let mut settings = sample();
+        settings.remember_gcloud(&account);
+        repo.upsert("work", settings).unwrap();
+        let text = fs::read_to_string(repo.path()).unwrap();
+        assert!(text.contains("type = \"gcloud\""), "{text}");
+        assert!(
+            text.contains("gcloud = \"/opt/google-cloud-sdk/bin/gcloud\""),
+            "{text}"
+        );
+        let profile = load_profile_with(&repo, &store, "work").unwrap();
+        assert!(matches!(&profile.credentials, Credentials::Gcloud(a) if *a == account));
+        assert_eq!(profile.settings.project_id.as_deref(), Some("test-project"));
+        let err = profile.service_account_key("work").unwrap_err().to_string();
+        assert!(err.contains("gcloud impersonation"), "{err}");
+
+        // Без пути gcloud ищется в PATH; обратно в профиль ключа — без пути к gcloud.
+        let mut settings = repo.get("work").unwrap().unwrap();
+        settings.remember_gcloud(&GcloudAccount {
+            gcloud: GcloudAccount::default_program(),
+            ..account
+        });
+        assert_eq!(settings.gcloud, None);
+        settings.remember_key(&generated_key("test-project"));
+        assert_eq!(settings.kind, ProfileKind::ServiceAccount);
+        repo.upsert("work", settings).unwrap();
+        assert!(!fs::read_to_string(repo.path()).unwrap().contains("type"));
+
+        // Профиль gcloud без адреса — ошибка с подсказкой.
+        fs::write(repo.path(), "[profiles.broken]\ntype = \"gcloud\"\n").unwrap();
+        let err = load_profile_with(&repo, &store, "broken").unwrap_err();
+        assert!(err.to_string().contains("--impersonate"), "{err}");
     }
 }

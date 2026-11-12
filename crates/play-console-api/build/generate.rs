@@ -1221,9 +1221,16 @@ fn emit(
     out.push_str("static EXCLUDED: &[ExcludedOperationDef] = &[\n");
     for op in excluded {
         let reason = op.exclusion.map(Exclusion::rust_name).unwrap_or_default();
+        let media_upload = match &op.media_upload {
+            Some(upload) => format!(
+                "Some(MediaUploadDef {{ simple_path: {:?}, resumable_path: {:?}, max_size: {:?}, accept: &{:?} }})",
+                upload.simple_path, upload.resumable_path, upload.max_size, upload.accept
+            ),
+            None => "None".to_owned(),
+        };
         let _ = writeln!(
             out,
-            "    ExcludedOperationDef {{ operation_id: {:?}, api: {:?}, toolset: {:?}, summary: {:?}, method: {}, path: {:?}, access: {}, reason: {reason}, alternative: {:?} }},",
+            "    ExcludedOperationDef {{ operation_id: {:?}, api: {:?}, toolset: {:?}, summary: {:?}, method: {}, path: {:?}, access: {}, reason: {reason}, alternative: {:?}, media_upload: {media_upload} }},",
             op.method_id,
             op.api,
             op.toolset,

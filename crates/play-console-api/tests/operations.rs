@@ -10,7 +10,7 @@ use play_console_api::spec::{
 use serde_json::{Value, json};
 
 /// Наборы инструментов — ровно эти, в этом порядке.
-const TOOLSETS: [&str; 13] = [
+const TOOLSETS: [&str; 14] = [
     "apps",
     "releases",
     "listing",
@@ -24,14 +24,16 @@ const TOOLSETS: [&str; 13] = [
     "reports",
     "games",
     "app-stores",
+    "firebase-distribution",
 ];
 
-const SNAPSHOTS: [&str; 5] = [
+const SNAPSHOTS: [&str; 6] = [
     "androidpublisher.v3.json",
     "playdeveloperreporting.v1beta1.json",
     "gamesConfiguration.v1configuration.json",
     "gamesManagement.v1management.json",
     "playcustomapp.v1.json",
+    "firebaseappdistribution.v1.json",
 ];
 
 /// Методы снимков по `id`.
@@ -91,7 +93,8 @@ fn apis_match_snapshots() {
             "playdeveloperreporting",
             "gamesConfiguration",
             "gamesManagement",
-            "playcustomapp"
+            "playcustomapp",
+            "firebaseappdistribution"
         ]
     );
     let publisher = find_api("androidpublisher").expect("androidpublisher");
@@ -105,6 +108,10 @@ fn apis_match_snapshots() {
         find_api("playdeveloperreporting").map(|api| api.root_url),
         Some("https://playdeveloperreporting.googleapis.com/")
     );
+    assert_eq!(
+        find_api("firebaseappdistribution").map(|api| api.root_url),
+        Some("https://firebaseappdistribution.googleapis.com/")
+    );
 }
 
 #[test]
@@ -112,7 +119,7 @@ fn every_spec_method_is_kept_or_excluded() {
     let methods = spec_methods();
     assert_eq!(
         methods.len(),
-        145 + 25 + 10 + 18 + 1,
+        145 + 25 + 10 + 18 + 1 + 26,
         "число методов снимков"
     );
     assert_eq!(
@@ -317,6 +324,19 @@ fn toolsets_match_overlay() {
         by_id_toolset("androidpublisher.monetization.subscriptions.basePlans.activate"),
         "subscriptions"
     );
+    // Firebase App Distribution — отдельный набор, не по умолчанию, только свой сервис.
+    let firebase = find_toolset("firebase-distribution").expect("набор Firebase");
+    assert!(!firebase.default_enabled);
+    for op in operations().iter().filter(|op| op.toolset == firebase.slug) {
+        assert_eq!(op.api, "firebaseappdistribution", "{}", op.tool_name);
+        assert!(op.tool_name.contains("firebase"), "{}", op.tool_name);
+        assert_eq!(
+            op.scopes,
+            ["https://www.googleapis.com/auth/cloud-platform"],
+            "{}",
+            op.tool_name
+        );
+    }
 }
 
 #[test]
@@ -382,6 +402,44 @@ fn access_levels() {
         (
             "gamesConfiguration.achievementConfigurations.delete",
             AccessLevel::Destructive,
+        ),
+        // Firebase App Distribution: письма тестировщикам и удаление — уровень удаления,
+        // группы и заметки к релизу — запись, ожидание операции — чтение.
+        (
+            "firebaseappdistribution.projects.apps.releases.distribute",
+            AccessLevel::Destructive,
+        ),
+        (
+            "firebaseappdistribution.projects.testers.batchRemove",
+            AccessLevel::Destructive,
+        ),
+        (
+            "firebaseappdistribution.projects.apps.releases.batchDelete",
+            AccessLevel::Destructive,
+        ),
+        (
+            "firebaseappdistribution.projects.groups.delete",
+            AccessLevel::Destructive,
+        ),
+        (
+            "firebaseappdistribution.projects.apps.releases.patch",
+            AccessLevel::Write,
+        ),
+        (
+            "firebaseappdistribution.projects.groups.batchJoin",
+            AccessLevel::Write,
+        ),
+        (
+            "firebaseappdistribution.projects.testers.batchAdd",
+            AccessLevel::Write,
+        ),
+        (
+            "firebaseappdistribution.projects.apps.releases.operations.wait",
+            AccessLevel::Read,
+        ),
+        (
+            "firebaseappdistribution.projects.apps.releases.list",
+            AccessLevel::Read,
         ),
     ] {
         assert_eq!(by_id(id).access, level, "{id}");
@@ -574,6 +632,23 @@ fn media_and_pagination() {
         Some(("token", "/tokenPagination/nextPageToken"))
     );
     assert_eq!(page("get_review"), None);
+    assert_eq!(
+        page("list_firebase_releases"),
+        Some(("pageToken", "/nextPageToken"))
+    );
+
+    // Загрузка релиза Firebase исключена из инструментов (её делает составной инструмент),
+    // но описание загрузки остаётся в таблице исключённых.
+    let upload = find_excluded("firebaseappdistribution.media.upload").expect("загрузка Firebase");
+    let media = upload.media_upload.expect("описание загрузки");
+    assert_eq!(media.simple_path, "/upload/v1/{+app}/releases:upload");
+    assert_eq!(media.resumable_path, None);
+    assert!(
+        excluded_operations()
+            .iter()
+            .filter(|op| op.operation_id != upload.operation_id)
+            .all(|op| op.media_upload.is_none())
+    );
     assert_eq!(
         page("query_crash_rate"),
         None,

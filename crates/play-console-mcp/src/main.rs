@@ -7,8 +7,10 @@
 mod browser;
 mod cli;
 mod clients;
+mod credentials;
 mod guide;
 mod login;
+mod oauth_login;
 mod profiles;
 mod ui;
 mod verify;
@@ -129,6 +131,58 @@ mod testing {
     pub fn generated_key(project: &str) -> ServiceAccountKey {
         ServiceAccountKey::parse(&generated_key_json(project)).unwrap()
     }
+
+    /// Адрес сервисного аккаунта проекта `project` для профилей gcloud.
+    pub fn service_account(project: &str) -> String {
+        format!("publisher@{project}.iam.gserviceaccount.com")
+    }
+
+    /// Client id выдуманного OAuth-клиента Desktop app.
+    pub const OAUTH_CLIENT_ID: &str = "1234567890-testclient.apps.googleusercontent.com";
+
+    /// JSON файла OAuth-клиента Desktop app (`client_secret_….json`) с выдуманными значениями.
+    pub fn oauth_client_file() -> String {
+        serde_json::to_string_pretty(&json!({
+            "installed": {
+                "client_id": OAUTH_CLIENT_ID,
+                "project_id": "test-project",
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "client_secret": (["test", "client", "secret"].join("-")),
+                "redirect_uris": ["http://localhost"]
+            }
+        }))
+        .unwrap()
+    }
+
+    /// Вход через OAuth-клиент с выданными областями `scopes`.
+    pub fn user_credential(scopes: &[&str]) -> play_console_api::user_oauth::UserCredential {
+        use play_console_api::user_oauth::{OAuthClient, UserCredential};
+        let client = OAuthClient::parse_client_file(&oauth_client_file()).unwrap();
+        UserCredential::new(
+            client,
+            "test-refresh-token",
+            scopes.iter().map(|s| (*s).to_owned()).collect(),
+        )
+        .unwrap()
+    }
+
+    /// Поддельный gcloud во временном каталоге: печатает токен `token` в формате
+    /// `--format=json` и записывает свои аргументы в `args.txt` рядом с собой.
+    #[cfg(unix)]
+    pub fn fake_gcloud(dir: &std::path::Path, token: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("gcloud");
+        let log = dir.join("args.txt");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho '{{\"token\": \"{token}\", \
+             \"expiry\": \"2999-01-01T00:00:00Z\"}}'\n",
+            log.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +237,56 @@ mod tests {
         );
         // Ключ содержимым в аргументе не принимается.
         assert!(Cli::try_parse_from(["play-console-mcp", "auth", "login", "--key", "{}"]).is_err());
+
+        // gcloud impersonation: без ключа; --gcloud только вместе с --impersonate.
+        let cli = Cli::try_parse_from([
+            "play-console-mcp",
+            "auth",
+            "login",
+            "--impersonate",
+            "publisher@test-project.iam.gserviceaccount.com",
+            "--gcloud",
+            "/opt/gcloud/bin/gcloud",
+        ])
+        .unwrap();
+        let Command::Auth(AuthCommand::Login(args)) = cli.command else {
+            panic!("expected auth login");
+        };
+        assert_eq!(
+            args.impersonate.as_deref(),
+            Some("publisher@test-project.iam.gserviceaccount.com")
+        );
+        assert!(args.gcloud.is_some());
+        for bad in [
+            &[
+                "--impersonate",
+                "a@b.iam.gserviceaccount.com",
+                "--key-file",
+                "k.json",
+            ][..],
+            &[
+                "--impersonate",
+                "a@b.iam.gserviceaccount.com",
+                "--key-stdin",
+            ],
+            &["--gcloud", "/opt/gcloud"],
+        ] {
+            let mut argv = vec!["play-console-mcp", "auth", "login"];
+            argv.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
+        assert!(
+            Cli::try_parse_from([
+                "play-console-mcp",
+                "connect",
+                "codex",
+                "--impersonate",
+                "a@b.iam.gserviceaccount.com",
+                "--key-file",
+                "k.json"
+            ])
+            .is_err()
+        );
 
         let cli = Cli::try_parse_from(["play-console-mcp", "auth", "status", "--check", "--json"])
             .unwrap();

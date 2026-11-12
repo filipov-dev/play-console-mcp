@@ -91,6 +91,18 @@ pub struct ServerOptions {
     /// Составные инструменты, из которых регистрируются подходящие по уровню доступа, набору
     /// и локальным файлам. По умолчанию — [`composite::all`].
     pub composite_tools: Vec<CompositeTool>,
+    /// Сервер работает по HTTP на другой машине (`serve --http`): инструкции для агента
+    /// говорят об операторе сервера и каталоге на сервере вместо флагов запуска, профиля и
+    /// файлов пользователя. `None` — stdio-сервер на машине агента.
+    pub http: Option<HttpMode>,
+}
+
+/// Особенности HTTP-режима, которые влияют на инструкции для агента.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HttpMode {
+    /// Access token Google присылает клиент MCP в каждом запросе (сервер его не хранит);
+    /// иначе токены выпускает сервер по ключу сервисного аккаунта на своей стороне.
+    pub client_google_token: bool,
 }
 
 impl Default for ServerOptions {
@@ -107,6 +119,7 @@ impl Default for ServerOptions {
             reports_bucket: None,
             local_files: true,
             composite_tools: composite::all(),
+            http: None,
         }
     }
 }

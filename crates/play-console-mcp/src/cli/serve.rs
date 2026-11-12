@@ -1,29 +1,34 @@
-//! `play-console-mcp serve` — запуск MCP-сервера через stdio.
+//! `play-console-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http`,
+//! [`http_server`]: ключ на стороне сервера, клиенты приходят с токенами доступа).
 //!
 //! stdout занят протоколом MCP, всё остальное (логи, ошибки запуска) — только в stderr.
 //! Ошибка запуска (нет ключа, хранилище недоступно, неизвестный набор) возвращается до
 //! начала протокола: в stdout ничего не пишется, код выхода ненулевой.
 //!
 //! Уровень доступа и наборы: флаги командной строки, если заданы, иначе настройки профиля,
-//! иначе только чтение и наборы по умолчанию. Ключ сервисного аккаунта — только из
-//! системного хранилища по профилю; access token выпускается лениво, при первом запросе к
-//! API, поэтому запуск и `initialize`/`tools/list` обходятся без сети.
+//! иначе только чтение и наборы по умолчанию. Учётные данные — только из профиля (ключ
+//! сервисного аккаунта и вход через OAuth-клиент — из системного хранилища, gcloud
+//! impersonation — через gcloud);
+//! access token выпускается лениво, при первом запросе к API, поэтому запуск и
+//! `initialize`/`tools/list` обходятся без сети и без запуска gcloud.
 //!
 //! Пользовательские инструменты (`tools.toml` рядом с `profiles.toml` и `--tools-file`)
 //! загружаются и проверяются до начала протокола. Фильтры `jq` выполняются в дочернем
 //! процессе этого же бинарника ([`crate::cli::jq_worker`]).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use clap::Args;
+use play_console_api::AccessLevel;
 use play_console_api::auth::{KEYRING_SERVICE, KeyStore, KeyringStore, KeyringVault};
 use play_console_api::executor::{ApiClient, ClientConfig};
 use play_console_api::external::ExternalClient;
 use play_console_api::key::mask_email;
-use play_console_api::{AccessLevel, CachedTokens};
+use play_console_api::oauth::SCOPES;
 use play_console_mcp_core::composite::SecretVault;
 use play_console_mcp_core::server::PROCESSING_INPUT_LIMIT;
 use play_console_mcp_core::{
@@ -35,11 +40,16 @@ use rmcp::transport::stdio;
 use tracing_subscriber::EnvFilter;
 
 use crate::cli::{jq_worker, tools};
+use crate::credentials::{service_token_sources, token_source};
 use crate::profiles::{
-    DEFAULT_PROFILE, PROFILE_ENV, ProfileRepo, ProfileSettings, load_profile_with,
+    DEFAULT_PROFILE, PROFILE_ENV, ProfileKind, ProfileRepo, ProfileSettings, load_profile_with,
     validate_profile_name,
 };
 use crate::ui::{TerminalUi, Ui};
+
+mod access_tokens;
+mod http_server;
+mod key_file;
 
 /// Таймаут запроса к API по умолчанию, секунды.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -73,11 +83,14 @@ is always read when it exists; --tools-file adds more files. Each custom tool ca
 operation with fixed arguments and an optional `jq` filter; see `play-console-mcp tools check \
 --help` for the format.
 
-Service account key: read only from the profile (the JSON key in the system keychain); store \
-it with `play-console-mcp auth login`. The key is never read from environment variables, \
-GOOGLE_APPLICATION_CREDENTIALS, gcloud files or command-line arguments. Access tokens are \
-requested on the first API call and kept in memory only, so starting the server needs no \
-network.
+Credentials: read only from the profile: the JSON key of a service account in the system \
+keychain, gcloud impersonation of a service account (`auth login --impersonate`), where \
+gcloud prints short-lived tokens and no key exists, or your own Google account through your \
+OAuth client (`auth login --oauth-client`), whose refresh token is in the system keychain; \
+set them up with `play-console-mcp auth login`. Credentials are never read from environment \
+variables, GOOGLE_APPLICATION_CREDENTIALS, gcloud files or command-line arguments (the only \
+exception is --key-file of HTTP mode, below). Access tokens are requested on the first API \
+call and kept in memory only, so starting the server needs no network.
 
 Responses: tools return the JSON response of the Google API. When there is a next page, the \
 response is wrapped as {\"result\", \"pagination\": {\"next_page_token\", \"pass_as\"}}. \
@@ -97,7 +110,23 @@ links: a link that leads outside these directories is rejected, and existing fil
 overwritten.
 
 Logs go to stderr only (stdout carries the MCP protocol). The level comes from --log-level, \
-otherwise from RUST_LOG, otherwise `warn`.")]
+otherwise from RUST_LOG, otherwise `warn`.
+
+HTTP mode (--http): the server listens on --listen (default 127.0.0.1:8768) and serves MCP at \
+/mcp (Streamable HTTP, stateless, JSON responses) and a health check at /health. The service \
+account key stays on the server: it comes from the system keychain of --profile or, in a \
+container, from --key-file (a Docker or Kubernetes secret readable only by its owner, mode \
+0600 or 0400). Clients send an access token in `Authorization: Bearer <token>`; \
+--access-tokens names a TOML file with the SHA-256 of every token and its access level and \
+toolsets ([[tokens]] with name, sha256, access = read|write|destructive, toolsets, \
+google_token = server|client). A token's access cannot exceed --allow-write or \
+--allow-destructive of the server; tokens without toolsets get --toolsets. With google_token = \
+\"client\" the client sends its own Google access token in X-Google-Access-Token, and the \
+server uses it for that request only. Requests without a known token get HTTP 401. File tools \
+work only with server directories given with --allow-path and are not registered without \
+it; custom tools come only from --tools-file. Requests must use a loopback Host, the \
+--listen address or an --allowed-host; browser requests are rejected unless their Origin is \
+allowed with --allowed-origin. Outside loopback, put the server behind a TLS reverse proxy.")]
 pub struct ServeArgs {
     /// Profile with the service account key [default: default].
     #[arg(long, env = PROFILE_ENV)]
@@ -114,8 +143,8 @@ pub struct ServeArgs {
     #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
     pub toolsets: Vec<String>,
     /// Load toolsets on demand: start with only the search, request and toolset tools, and
-    /// let the agent enable toolsets with `enable_toolset`.
-    #[arg(long)]
+    /// let the agent enable toolsets with `enable_toolset`. Not available with --http.
+    #[arg(long, conflicts_with = "http")]
     pub dynamic_toolsets: bool,
     /// Additional custom tools file (same format as ~/.config/play-console-mcp/tools.toml).
     /// Repeatable.
@@ -134,9 +163,36 @@ pub struct ServeArgs {
     #[arg(long, value_name = "LEVEL")]
     pub log_level: Option<String>,
     /// Print the effective profile, access level and toolsets, then exit without starting
-    /// the server (no network).
-    #[arg(long)]
+    /// the server (no network). Not available with --http.
+    #[arg(long, conflicts_with = "http")]
     pub status: bool,
+    /// Serve MCP over HTTP instead of stdio; clients authenticate with access tokens and the
+    /// service account key stays on the server.
+    #[arg(long)]
+    pub http: bool,
+    /// Address and port to listen on in HTTP mode [default: 127.0.0.1:8768].
+    #[arg(long, value_name = "IP:PORT", requires = "http")]
+    pub listen: Option<SocketAddr>,
+    /// HTTP mode: TOML file with the SHA-256 hashes, access levels and toolsets of the
+    /// clients' access tokens. Required with --http.
+    #[arg(long, value_name = "PATH", requires = "http")]
+    pub access_tokens: Option<PathBuf>,
+    /// HTTP mode: read the service account key from this file (a Docker or Kubernetes
+    /// secret, mode 0600 or 0400) instead of the system keychain of the profile.
+    #[arg(long, value_name = "PATH", requires = "http")]
+    pub key_file: Option<PathBuf>,
+    /// Extra allowed Host header value in HTTP mode: a name (any port) or name:port.
+    /// Repeatable. Loopback names and the --listen address are always allowed.
+    #[arg(long, value_name = "HOST", requires = "http")]
+    pub allowed_host: Vec<String>,
+    /// Browser Origin allowed in HTTP mode, e.g. http://localhost:6274 (`:*` for any port).
+    /// Repeatable. Requests without an Origin header are always allowed.
+    #[arg(long, value_name = "ORIGIN", requires = "http")]
+    pub allowed_origin: Vec<String>,
+    /// Maximum size of an MCP request body in HTTP mode; larger requests get HTTP 413
+    /// [default: 1048576].
+    #[arg(long, value_name = "BYTES", requires = "http")]
+    pub max_request_bytes: Option<usize>,
 }
 
 impl ServeArgs {
@@ -152,6 +208,9 @@ impl ServeArgs {
         if self.max_response_bytes == 0 {
             bail!("--max-response-bytes must be greater than 0");
         }
+        if self.max_request_bytes == Some(0) {
+            bail!("--max-request-bytes must be greater than 0");
+        }
         // Неизвестный набор в флагах — ошибка до обращения к профилю и хранилищу ключей.
         normalize_toolsets(&self.toolsets).map_err(|err| anyhow!(err))?;
         validate_profile_name(self.profile())
@@ -161,6 +220,9 @@ impl ServeArgs {
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     init_logging(args.log_level.as_deref())?;
     args.validate()?;
+    if args.http {
+        return http_server::run_from_args(&args).await;
+    }
     let repo = ProfileRepo::open_default()?;
     if args.status {
         return status(&KeyringStore, &repo, &args, &mut TerminalUi);
@@ -226,11 +288,14 @@ impl Setup {
         let mut options = effective_options(args, &profile.settings)?;
         options.custom_tools = tools::load(Some(&tools::user_tools_file(repo)), &args.tools_file)?;
         options.jq = jq_worker::current_runner();
-        // Ключ уходит в источник токенов; токен выпускается при первом запросе.
-        let tokens = CachedTokens::service_account(profile.key)
-            .map_err(|err| anyhow!("cannot use the service account key: {err}"))?;
-        let mut config = ClientConfig::new(Some(Arc::new(tokens)))
+        // Учётные данные уходят в источник токенов; токен выпускается при первом запросе.
+        let tokens = token_source(&profile.credentials, SCOPES)
+            .map_err(|err| anyhow!("cannot use the credentials of the profile: {err}"))?;
+        let mut config = ClientConfig::new(Some(tokens))
             .map_err(|err| anyhow!("cannot configure the Google Play API client: {err}"))?;
+        // Сервисы со своими областями (Firebase App Distribution — cloud-platform): свой
+        // источник по тем же учётным данным, тоже ленивый.
+        config.service_tokens = service_token_sources(&profile.credentials);
         config.timeout = Duration::from_secs(args.timeout);
         config.max_response_bytes = args.max_response_bytes;
         Ok(Self {
@@ -343,7 +408,11 @@ pub fn status(
     args.validate()?;
     let profile = args.profile();
     let settings = repo.get(profile)?.unwrap_or_default();
-    let has_key = store.contains(profile)?;
+    // У профиля gcloud в хранилище ничего нет: к нему не обращаемся.
+    let has_key = match settings.kind {
+        ProfileKind::ServiceAccount | ProfileKind::Oauth => store.contains(profile)?,
+        ProfileKind::Gcloud => settings.client_email.is_some(),
+    };
     let (access, access_source) = effective_access(args, &settings);
     let (_, toolsets_source) = effective_toolsets(args, &settings)?;
     let tools_file = tools::user_tools_file(repo);
@@ -355,24 +424,43 @@ pub fn status(
     let files = FilePolicy::with_defaults(&args.allow_path).map_err(|err| anyhow!(err))?;
 
     ui.say(&format!("Profile:   {profile}"));
-    ui.say(&format!(
-        "Key:       {}",
-        if has_key {
+    let key_line = match (settings.kind, has_key) {
+        (ProfileKind::ServiceAccount, true) => {
             format!("stored in the system keychain (service `{KEYRING_SERVICE}`)")
-        } else {
-            format!(
-                "not found; store it with `play-console-mcp auth login --profile {profile} \
-                 --key-file <service-account.json>`"
-            )
         }
-    ));
-    ui.say(&format!(
-        "Account:   {}",
-        settings
+        (ProfileKind::ServiceAccount, false) => format!(
+            "not found; store it with `play-console-mcp auth login --profile {profile} \
+             --key-file <service-account.json>`"
+        ),
+        (ProfileKind::Gcloud, true) => format!(
+            "none needed: gcloud impersonation ({})",
+            settings.gcloud.as_deref().map_or_else(
+                || "gcloud from PATH".to_owned(),
+                |p| p.display().to_string()
+            )
+        ),
+        (ProfileKind::Gcloud, false) => format!(
+            "gcloud impersonation without a service account; run `play-console-mcp auth login \
+             --profile {profile} --impersonate <SERVICE_ACCOUNT_EMAIL>`"
+        ),
+        (ProfileKind::Oauth, true) => format!(
+            "none needed: Google sign-in through your OAuth client, stored in the system \
+             keychain (service `{KEYRING_SERVICE}`)"
+        ),
+        (ProfileKind::Oauth, false) => format!(
+            "no Google sign-in found; sign in with `play-console-mcp auth login --profile \
+             {profile} --oauth-client <client_secret.json>`"
+        ),
+    };
+    ui.say(&format!("Key:       {key_line}"));
+    let account = match settings.kind {
+        ProfileKind::Oauth => "your Google account".to_owned(),
+        _ => settings
             .client_email
             .as_deref()
-            .map_or_else(|| "unknown".to_owned(), mask_email)
-    ));
+            .map_or_else(|| "unknown".to_owned(), mask_email),
+    };
+    ui.say(&format!("Account:   {account}"));
     ui.say(&format!(
         "Project:   {}",
         settings.project_id.as_deref().unwrap_or("unknown")
@@ -437,7 +525,7 @@ pub fn status(
     ui.say(&format!("Files:     {}", files.describe_roots()));
     ui.say(&format!("Profiles:  {}", repo.path().display()));
     if !has_key {
-        ui.say("The server cannot start until the profile has a service account key.");
+        ui.say("The server cannot start until the profile has credentials.");
     }
     Ok(())
 }
@@ -679,8 +767,10 @@ mod tests {
             text.contains("Reports:   pubsite_prod_rev_0123456789"),
             "{text}"
         );
-        let canonical = extra.canonicalize().unwrap();
-        assert!(text.contains(&canonical.display().to_string()), "{text}");
+        // На Windows canonicalize даёт verbatim-путь, а статус показывает его без префикса.
+        let canonical = extra.canonicalize().unwrap().display().to_string();
+        let shown = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical);
+        assert!(text.contains(shown), "{text}");
 
         // Несуществующий каталог — ошибка запуска, а не молча пустой список.
         let missing = dir.path().join("missing");
@@ -714,6 +804,66 @@ mod tests {
         assert!(text.contains("auth login --profile ci"), "{text}");
     }
 
+    /// Профиль gcloud: ни ключа, ни хранилища; токен печатает поддельный gcloud.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serves_tools_with_gcloud_impersonation() {
+        use crate::credentials::GcloudAccount;
+        use crate::testing::{fake_gcloud, service_account};
+
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1beta1/apps:search"))
+            .and(header("authorization", "Bearer ya29.gcloud-served-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "apps": [{"name": "apps/com.example.app", "packageName": "com.example.app"}]
+            })))
+            .expect(1)
+            .mount(&api)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path().join("config"));
+        let mut saved = ProfileSettings::default();
+        saved.remember_gcloud(&GcloudAccount {
+            service_account: service_account("test-project"),
+            gcloud: fake_gcloud(dir.path(), "ya29.gcloud-served-token"),
+        });
+        repo.upsert("ci", saved).unwrap();
+        // Хранилище пустое: профилю gcloud оно не нужно.
+        let store = MemoryStore::new();
+        let text = status_text(&["--profile", "ci"], &repo, &store);
+        assert!(text.contains("Key:       none needed: gcloud"), "{text}");
+        assert!(!text.contains("cannot start"), "{text}");
+
+        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo).unwrap();
+        // gcloud при запуске не вызывается.
+        assert!(!dir.path().join("args.txt").exists());
+        setup.config.services = ServiceHosts::all_at(&api.uri()).unwrap();
+        setup.vault = Arc::new(MemoryVault::default());
+        let server = setup.server().unwrap();
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let handle = tokio::spawn(async move {
+            let running = server.serve(server_io).await.unwrap();
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.unwrap();
+        let result = client
+            .call_tool(CallToolRequestParams::new("search_apps"))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        let text = serde_json::to_string(&result.content).unwrap();
+        assert!(text.contains("com.example.app"), "{text}");
+        assert!(!text.contains("gcloud-served-token"), "{text}");
+        let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+        assert!(
+            args.contains("--impersonate-service-account=publisher@test-project"),
+            "{args}"
+        );
+        client.cancel().await.unwrap();
+        handle.await.unwrap();
+    }
+
     #[tokio::test]
     async fn serves_tools_from_profile() {
         let api = MockServer::start().await;
@@ -744,6 +894,13 @@ mod tests {
         let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo).unwrap();
         // Запуск не обращается к сети: токен ещё не запрошен.
         assert_eq!(api.received_requests().await.unwrap().len(), 0);
+        // Firebase App Distribution — свой источник токенов (область cloud-platform).
+        assert!(
+            setup
+                .config
+                .service_tokens
+                .contains_key(play_console_api::executor::FIREBASE_APP_DISTRIBUTION)
+        );
         setup.config.services = ServiceHosts::all_at(&api.uri()).unwrap();
         let fetcher = ServiceAccountFetcher::new(generated_key("test-project"), SCOPES)
             .unwrap()

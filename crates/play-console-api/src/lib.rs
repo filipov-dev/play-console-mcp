@@ -10,6 +10,9 @@
 //!   подписанные ссылки).
 //! - [`path`] — проверка и сборка относительных путей API.
 //! - [`oauth`] — access token: источник токенов, кэш, обмен JWT сервисного аккаунта.
+//! - [`gcloud`] — access token через gcloud impersonation (без JSON-ключа).
+//! - [`user_oauth`] — вход под своим Google-аккаунтом через собственный OAuth-клиент
+//!   (Desktop app, PKCE, refresh token).
 //! - [`key`] — JSON-ключ сервисного аккаунта: обёртки, которые не попадают в логи и `Debug`.
 //! - [`auth`] — хранение ключей в системном хранилище (Keychain и аналоги).
 //! - [`scrub`] — вырезание секретов по виду из текстов ошибок.
@@ -17,11 +20,13 @@
 pub mod auth;
 pub mod executor;
 pub mod external;
+pub mod gcloud;
 pub mod key;
 pub mod oauth;
 pub mod path;
 pub mod scrub;
 pub mod spec;
+pub mod user_oauth;
 
 pub use executor::{ApiClient, ApiError, ApiRequest, ApiResponse, ClientConfig, ServiceHosts};
 pub use key::{ClientEmail, KeyError, PrivateKeyId, ProjectId, ServiceAccountKey};

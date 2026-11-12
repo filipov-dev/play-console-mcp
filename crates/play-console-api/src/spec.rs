@@ -290,6 +290,9 @@ pub struct ExcludedOperationDef {
     pub reason: ExclusionReason,
     /// Что вызвать вместо метода (английский текст для агента); пустая строка — замены нет.
     pub alternative: &'static str,
+    /// Загрузка медиа, если метод принимает файл: ей пользуется составной инструмент,
+    /// который заменяет метод (загрузка релиза Firebase App Distribution).
+    pub media_upload: Option<MediaUploadDef>,
 }
 
 // Таблицы `APIS`, `TOOLSETS`, `OPERATIONS` и `EXCLUDED` строит `build.rs` из снимков

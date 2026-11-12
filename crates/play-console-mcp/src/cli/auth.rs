@@ -17,6 +17,15 @@
 //!
 //! После сохранения `auth login` в терминале предлагает удалить исходный файл (по
 //! умолчанию — нет). Без терминала (CI, скрипты, `--silent`) вопроса нет и файл не трогается.
+//!
+//! `auth login --impersonate <email>` создаёт профиль gcloud impersonation: ключа нет, в
+//! хранилище ничего, в `profiles.toml` — адрес сервисного аккаунта и путь к gcloud; ключ,
+//! оставшийся от прежнего способа входа, удаляется из хранилища.
+//!
+//! `auth login --oauth-client <client_secret.json>` — вход под своим Google-аккаунтом через
+//! OAuth-клиент пользователя ([`crate::oauth_login`]): OAuth-клиент, refresh token и выданные
+//! области — в хранилище, в `profiles.toml` — только `type = "oauth"` и проект клиента.
+//! `auth logout --forget` такого профиля ещё и отзывает refresh token в Google.
 
 use std::path::PathBuf;
 
@@ -28,9 +37,16 @@ use serde_json::json;
 
 pub use super::ProfileArg;
 use crate::browser::{BrowserEnv, decide};
+use crate::credentials::{Credentials, TokenEndpoints};
 use crate::guide::GuideOptions;
-use crate::login::{KeySource, offer_to_delete_key_file, store_new_key};
-use crate::profiles::{ProfileRepo, validate_bucket, validate_package, validate_profile_name};
+use crate::login::{
+    KeySource, forget_stored_key, offer_to_delete_key_file, restore_stored, setup_gcloud,
+    store_new_key,
+};
+use crate::oauth_login::{OAuthLoginOptions, SIGN_IN_TIMEOUT, short_scopes, sign_in};
+use crate::profiles::{
+    ProfileKind, ProfileRepo, validate_bucket, validate_package, validate_profile_name,
+};
 use crate::ui::{SilentUi, TerminalUi, Ui};
 use crate::verify::{ApiVerifier, KeyVerifier, check_request};
 
@@ -50,6 +66,20 @@ pub enum AuthCommand {
     /// saved in the system keychain. The key itself is never written to profiles.toml or
     /// printed. Replaces the stored key of the profile if there is one. If anything fails,
     /// nothing is stored.
+    ///
+    /// Without a key: --impersonate <EMAIL> makes a gcloud profile. You sign in to the Google
+    /// Cloud CLI with your own account (`gcloud auth login`), your account has the Service
+    /// Account Token Creator role on the service account, and the server gets short-lived
+    /// tokens with `gcloud auth print-access-token --impersonate-service-account`. Only the
+    /// service account address and the gcloud path are saved in profiles.toml; nothing goes
+    /// to the keychain.
+    ///
+    /// With your own Google account: --oauth-client <client_secret.json> signs in through
+    /// your OAuth client of type Desktop app. The browser opens the Google consent page
+    /// (PKCE, redirect to a loopback address on this machine); without a graphical session
+    /// or over SSH the link is printed and you paste the address the browser ends on. The
+    /// OAuth client, the refresh token and the granted scopes are saved in the system
+    /// keychain. Scopes are fixed at sign-in: add others with --oauth-scope.
     Login(LoginArgs),
     /// Show the profile, its service account (masked), project and whether the key is
     /// stored; with --check also get an access token and call GET /v1beta1/apps:search.
@@ -57,7 +87,10 @@ pub enum AuthCommand {
     /// The key and the access token are never printed. Exits with an error if the key is
     /// missing or the check fails.
     Status(StatusArgs),
-    /// Remove the stored service account key of the profile from the system keychain.
+    /// Remove the stored service account key or Google sign-in of the profile from the
+    /// system keychain.
+    ///
+    /// With --forget, the Google sign-in of an OAuth profile is also revoked at Google.
     Logout(LogoutArgs),
 }
 
@@ -72,6 +105,30 @@ pub struct LoginArgs {
     /// Read the JSON key from stdin, for example from a password manager CLI.
     #[arg(long)]
     pub key_stdin: bool,
+    /// Use no key: get tokens of this service account through gcloud impersonation
+    /// (needs `gcloud auth login` and the Service Account Token Creator role).
+    #[arg(
+        long,
+        value_name = "SERVICE_ACCOUNT_EMAIL",
+        conflicts_with_all = ["key_file", "key_stdin"]
+    )]
+    pub impersonate: Option<String>,
+    /// Path to gcloud for --impersonate [default: gcloud found in PATH].
+    #[arg(long, value_name = "PATH", requires = "impersonate")]
+    pub gcloud: Option<PathBuf>,
+    /// Sign in with your own Google account through your OAuth client of type Desktop app:
+    /// path to its JSON (client_secret_....json, Google Cloud console > APIs & Services >
+    /// Credentials). The file can be deleted afterwards.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["key_file", "key_stdin", "impersonate"]
+    )]
+    pub oauth_client: Option<PathBuf>,
+    /// Extra scope to request with --oauth-client besides the scopes of the server (repeat),
+    /// for example https://www.googleapis.com/auth/cloud-platform.
+    #[arg(long = "oauth-scope", value_name = "SCOPE", requires = "oauth_client")]
+    pub oauth_scopes: Vec<String>,
     /// Default package name for the tools (repeat or separate with commas). Replaces the
     /// packages saved in the profile.
     #[arg(long = "package", value_name = "NAME", value_delimiter = ',')]
@@ -109,7 +166,8 @@ pub struct StatusArgs {
 pub struct LogoutArgs {
     #[command(flatten)]
     pub profile: ProfileArg,
-    /// Also remove the profile settings from profiles.toml.
+    /// Also remove the profile settings from profiles.toml; for a Google sign-in
+    /// (--oauth-client) also revoke it at Google.
     #[arg(long)]
     pub forget: bool,
 }
@@ -143,7 +201,7 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<()> {
             status(&store, &repo, verifier.as_ref(), &mut ui, &args).await
         }
         AuthCommand::Logout(args) => {
-            logout(&store, &repo, &mut ui, &args.profile.profile, args.forget)
+            logout(&store, &repo, &mut ui, &args.profile.profile, args.forget).await
         }
     }
 }
@@ -155,6 +213,28 @@ pub async fn login<V: KeyVerifier>(
     ui: &mut dyn Ui,
     args: &LoginArgs,
     source: KeySource<'_>,
+) -> anyhow::Result<()> {
+    login_with(
+        store,
+        repo,
+        verifier,
+        ui,
+        args,
+        source,
+        &TokenEndpoints::default(),
+    )
+    .await
+}
+
+/// [`login`] с подменёнными адресами Google (тесты входа через OAuth-клиент).
+pub async fn login_with<V: KeyVerifier>(
+    store: &dyn KeyStore,
+    repo: &ProfileRepo,
+    verifier: Option<&V>,
+    ui: &mut dyn Ui,
+    args: &LoginArgs,
+    source: KeySource<'_>,
+    endpoints: &TokenEndpoints,
 ) -> anyhow::Result<()> {
     let profile = args.profile.profile.as_str();
     validate_profile_name(profile)?;
@@ -173,22 +253,90 @@ pub async fn login<V: KeyVerifier>(
         .map(validate_bucket)
         .transpose()?;
 
-    let previous = store.get(profile).ok();
-    let new_key = store_new_key(store, verifier, ui, profile, source).await?;
-    settings.remember_key(&new_key.key);
     if !packages.is_empty() {
         settings.packages = packages;
     }
     if reports_bucket.is_some() {
         settings.reports_bucket = reports_bucket;
     }
+
+    if let Some(email) = &args.impersonate {
+        let account = setup_gcloud(verifier, ui, email, args.gcloud.as_deref()).await?;
+        settings.remember_gcloud(&account);
+        repo.upsert(profile, settings)?;
+        ui.say(&format!(
+            "Profile `{profile}` saved to {} (gcloud impersonation, no key).",
+            repo.path().display()
+        ));
+        // Только после записи профиля: иначе профиль ключа остался бы без ключа.
+        forget_stored_key(store, ui, profile);
+        return Ok(());
+    }
+
+    if let Some(client_file) = &args.oauth_client {
+        if args.silent {
+            bail!("--oauth-client needs a terminal and a browser; it does not work with --silent");
+        }
+        let options = OAuthLoginOptions {
+            client_file,
+            extra_scopes: &args.oauth_scopes,
+            browser: decide(args.no_browser, &BrowserEnv::current()),
+            endpoints: endpoints.clone(),
+            timeout: SIGN_IN_TIMEOUT,
+        };
+        let grant = sign_in(ui, &options).await?;
+        let credential = grant.credential;
+        match verifier {
+            Some(verifier) => {
+                let outcome = verifier
+                    .check_credentials(&Credentials::OAuth(credential.clone()))
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "{err:#} Nothing was saved. Re-run with --no-verify to save the \
+                             sign-in without verification."
+                        )
+                    })?;
+                ui.say(&format!("Sign-in works: {outcome}."));
+            }
+            None => ui.say("Skipping the check (--no-verify)."),
+        }
+        let previous = store.get_credential(profile).ok();
+        store.set_user(profile, &credential)?;
+        settings.remember_oauth(&credential);
+        if let Err(err) = repo.upsert(profile, settings) {
+            if let Err(restore) = restore_stored(store, profile, previous.as_ref()) {
+                return Err(err.context(format!(
+                    "the profile was not saved, and the keychain could not be restored \
+                     ({restore})"
+                )));
+            }
+            return Err(err.context("the profile was not saved; the keychain was left unchanged"));
+        }
+        ui.say(&format!(
+            "Google sign-in {} in the system keychain (service `{KEYRING_SERVICE}`, account \
+             `{profile}`); profile `{profile}` saved to {}.",
+            if previous.is_some() {
+                "replaced"
+            } else {
+                "saved"
+            },
+            repo.path().display()
+        ));
+        ui.say(&format!(
+            "The OAuth client is saved with the sign-in: {} is no longer needed by \
+             play-console-mcp.",
+            client_file.display()
+        ));
+        return Ok(());
+    }
+
+    let previous = store.get_credential(profile).ok();
+    let new_key = store_new_key(store, verifier, ui, profile, source).await?;
+    settings.remember_key(&new_key.key);
     if let Err(err) = repo.upsert(profile, settings) {
         // Профиль не записан — возвращаем хранилище в прежнее состояние.
-        let restored = match &previous {
-            Some(key) => store.set(profile, key),
-            None => store.delete(profile),
-        };
-        if let Err(restore) = restored {
+        if let Err(restore) = restore_stored(store, profile, previous.as_ref()) {
             return Err(err.context(format!(
                 "the profile was not saved, and the keychain could not be restored ({restore})"
             )));
@@ -224,59 +372,123 @@ pub async fn status<V: KeyVerifier>(
     // Что мешает работе профиля; при непустом списке команда завершается ошибкой.
     let mut problems: Vec<String> = Vec::new();
 
-    let (key, key_state) = match store.get(profile) {
-        Ok(key) => (
-            Some(key),
-            format!(
-                "stored in the system keychain (service `{KEYRING_SERVICE}`, account `{profile}`)"
+    let kind = settings.kind;
+    let (credentials, key_state) = match kind {
+        ProfileKind::ServiceAccount => match store.get(profile) {
+            Ok(key) => (
+                Some(Credentials::ServiceAccount(key)),
+                format!(
+                    "stored in the system keychain (service `{KEYRING_SERVICE}`, account \
+                     `{profile}`)"
+                ),
             ),
-        ),
-        Err(AuthError::NotFound { .. }) => {
-            problems.push("no service account key in the keychain".into());
-            (None, "not found in the system keychain".to_owned())
-        }
-        Err(err @ AuthError::Corrupted { .. }) => {
-            problems.push(err.to_string());
-            (
-                None,
-                "the stored value is not a valid service account key".to_owned(),
-            )
-        }
-        Err(err) => {
-            problems.push("the system keychain is not available".into());
-            (None, format!("unavailable ({err})"))
-        }
-    };
-    // Адрес и проект — из ключа; без ключа — из профиля.
-    let email = key
-        .as_ref()
-        .map(|k| k.client_email().masked())
-        .or_else(|| settings.client_email.as_deref().map(mask_email));
-    let project = key
-        .as_ref()
-        .map(|k| k.project_id().as_str().to_owned())
-        .or_else(|| settings.project_id.clone());
-
-    let (check_state, check_detail) = match (&key, verifier) {
-        (None, _) => ("skipped", "the key is not available".to_owned()),
-        (Some(_), None) => ("not_checked", "pass --check to call the API".to_owned()),
-        (Some(key), Some(verifier)) => match verifier.check(key).await {
-            Ok(outcome) => ("ok", outcome.to_string()),
+            Err(AuthError::NotFound { .. }) => {
+                problems.push("no service account key in the keychain".into());
+                (None, "not found in the system keychain".to_owned())
+            }
+            Err(err @ AuthError::Corrupted { .. }) => {
+                problems.push(err.to_string());
+                (
+                    None,
+                    "the stored value is not a valid service account key".to_owned(),
+                )
+            }
             Err(err) => {
-                problems.push(format!("{} failed", check_request()));
-                ("failed", format!("{err:#}"))
+                problems.push("the system keychain is not available".into());
+                (None, format!("unavailable ({err})"))
             }
         },
+        ProfileKind::Oauth => match store.get_user(profile) {
+            Ok(credential) => {
+                let missing = credential.missing_scopes(play_console_api::oauth::SCOPES);
+                if !missing.is_empty() {
+                    problems.push(format!(
+                        "the Google sign-in does not include the scopes the server needs ({})",
+                        missing.join(", ")
+                    ));
+                }
+                (
+                    Some(Credentials::OAuth(credential)),
+                    format!(
+                        "Google sign-in stored in the system keychain (service \
+                         `{KEYRING_SERVICE}`, account `{profile}`)"
+                    ),
+                )
+            }
+            Err(AuthError::NotFound { .. }) => {
+                problems.push("no Google sign-in in the keychain".into());
+                (None, "not found in the system keychain".to_owned())
+            }
+            Err(err @ (AuthError::Corrupted { .. } | AuthError::OtherKind { .. })) => {
+                problems.push(err.to_string());
+                (None, "the stored value is not a Google sign-in".to_owned())
+            }
+            Err(err) => {
+                problems.push("the system keychain is not available".into());
+                (None, format!("unavailable ({err})"))
+            }
+        },
+        // У профиля gcloud в хранилище ничего нет: к нему не обращаемся.
+        ProfileKind::Gcloud => match settings.gcloud_account(profile) {
+            Ok(account) => {
+                let state = format!(
+                    "none needed: gcloud impersonation with {}",
+                    account.gcloud.display()
+                );
+                if account.gcloud.is_absolute() && !account.gcloud.is_file() {
+                    problems.push(format!("gcloud not found at {}", account.gcloud.display()));
+                }
+                (Some(Credentials::Gcloud(account)), state)
+            }
+            Err(err) => {
+                problems.push(format!("{err:#}"));
+                (
+                    None,
+                    "gcloud impersonation without a service account".to_owned(),
+                )
+            }
+        },
+    };
+    // Адрес и проект — из учётных данных; без них — из профиля.
+    let oauth = match &credentials {
+        Some(Credentials::OAuth(credential)) => Some(credential),
+        _ => None,
+    };
+    let email = match &credentials {
+        Some(Credentials::OAuth(_)) => None,
+        Some(credentials) => Some(credentials.masked_account()),
+        None => settings.client_email.as_deref().map(mask_email),
+    };
+    let project = credentials
+        .as_ref()
+        .and_then(Credentials::project)
+        .or_else(|| settings.project_id.clone());
+
+    let (check_state, check_detail) = match (&credentials, verifier) {
+        (None, _) => ("skipped", "the credentials are not available".to_owned()),
+        (Some(_), None) => ("not_checked", "pass --check to call the API".to_owned()),
+        (Some(credentials), Some(verifier)) => {
+            match verifier.check_credentials(credentials).await {
+                Ok(outcome) => ("ok", outcome.to_string()),
+                Err(err) => {
+                    problems.push(format!("{} failed", check_request()));
+                    ("failed", format!("{err:#}"))
+                }
+            }
+        }
     };
 
     if args.json {
         let value = json!({
             "profile": profile,
+            "type": kind.name(),
             "ready": problems.is_empty(),
             "service_account": email,
             "project_id": project,
             "key": key_state,
-            "key_stored": key.is_some(),
+            "key_stored": matches!(credentials, Some(Credentials::ServiceAccount(_))),
+            "oauth_client": oauth.map(|c| c.client().masked_client_id()),
+            "oauth_scopes": oauth.map(|c| c.scopes().to_vec()),
             "check": {"status": check_state, "detail": check_detail},
             "packages": settings.packages,
             "reports_bucket": settings.reports_bucket,
@@ -289,10 +501,23 @@ pub async fn status<V: KeyVerifier>(
         ui.say(&serde_json::to_string_pretty(&value)?);
     } else {
         ui.say(&format!("Profile:         {profile}"));
-        ui.say(&format!(
-            "Service account: {}",
-            email.as_deref().unwrap_or("-")
-        ));
+        ui.say(&format!("Sign-in:         {}", kind.describe()));
+        match oauth {
+            Some(credential) => {
+                ui.say(&format!(
+                    "Account:         your Google account (OAuth client {})",
+                    credential.client().masked_client_id()
+                ));
+                ui.say(&format!(
+                    "Scopes:          {}",
+                    short_scopes(credential.scopes())
+                ));
+            }
+            None => ui.say(&format!(
+                "Service account: {}",
+                email.as_deref().unwrap_or("-")
+            )),
+        }
         ui.say(&format!(
             "Project:         {}",
             project.as_deref().unwrap_or("-")
@@ -338,24 +563,55 @@ pub async fn status<V: KeyVerifier>(
     }
 
     if !problems.is_empty() {
+        let fix = match kind {
+            ProfileKind::ServiceAccount => "--key-file <service-account.json>",
+            ProfileKind::Gcloud => "--impersonate <SERVICE_ACCOUNT_EMAIL>",
+            ProfileKind::Oauth => "--oauth-client <client_secret.json>",
+        };
         bail!(
             "profile `{profile}` is not ready: {}. Fix it with `play-console-mcp auth login \
-             --profile {profile} --key-file <service-account.json>`",
+             --profile {profile} {fix}`",
             problems.join("; ")
         );
     }
     Ok(())
 }
 
-pub fn logout(
+pub async fn logout(
     store: &dyn KeyStore,
     repo: &ProfileRepo,
     ui: &mut dyn Ui,
     profile: &str,
     forget: bool,
 ) -> anyhow::Result<()> {
+    logout_with(store, repo, ui, profile, forget, &TokenEndpoints::default()).await
+}
+
+/// [`logout`] с подменёнными адресами Google (тесты).
+pub async fn logout_with(
+    store: &dyn KeyStore,
+    repo: &ProfileRepo,
+    ui: &mut dyn Ui,
+    profile: &str,
+    forget: bool,
+    endpoints: &TokenEndpoints,
+) -> anyhow::Result<()> {
     validate_profile_name(profile)?;
+    let kind = repo.get(profile)?.unwrap_or_default().kind;
+    if kind == ProfileKind::Oauth {
+        return logout_oauth(store, repo, ui, profile, forget, endpoints).await;
+    }
     match store.delete(profile) {
+        // Ключ, оставшийся от прежнего способа входа, тоже удаляется.
+        Ok(()) if kind == ProfileKind::Gcloud => ui.say(&format!(
+            "Removed a leftover service account key of profile `{profile}` from the system \
+             keychain."
+        )),
+        Err(AuthError::NotFound { .. }) if kind == ProfileKind::Gcloud => ui.say(&format!(
+            "Profile `{profile}` uses gcloud impersonation: nothing is stored in the system \
+             keychain. Remove the profile with --forget, or sign out of gcloud (`gcloud auth \
+             revoke`)."
+        )),
         Ok(()) => ui.say(&format!(
             "Service account key of profile `{profile}` removed from the system keychain. If \
              the key is no longer needed anywhere, also delete it in Google Cloud (IAM & Admin \
@@ -368,6 +624,64 @@ pub fn logout(
         }
         Err(err) => return Err(err.into()),
     }
+    forget_settings(repo, ui, profile, forget)
+}
+
+/// Выход из профиля Google-аккаунта: запись удаляется из хранилища, а с `--forget` вход
+/// ещё и отзывается в Google. Без `--forget` не отзываем: отзыв снимает доступ OAuth-клиента
+/// к аккаунту целиком, в том числе у других профилей с тем же клиентом и аккаунтом.
+async fn logout_oauth(
+    store: &dyn KeyStore,
+    repo: &ProfileRepo,
+    ui: &mut dyn Ui,
+    profile: &str,
+    forget: bool,
+    endpoints: &TokenEndpoints,
+) -> anyhow::Result<()> {
+    let stored = match store.get_user(profile) {
+        Ok(credential) => Some(credential),
+        Err(AuthError::NotFound { .. }) => None,
+        Err(AuthError::Corrupted { .. } | AuthError::OtherKind { .. }) => None,
+        Err(err) => return Err(err.into()),
+    };
+    if forget && let Some(credential) = &stored {
+        let revoked = match endpoints.oauth() {
+            Ok(endpoints) => play_console_api::user_oauth::revoke(credential, &endpoints).await,
+            Err(err) => Err(err),
+        };
+        match revoked {
+            Ok(()) => ui.say(&format!(
+                "Google sign-in of profile `{profile}` revoked: the OAuth client no longer has \
+                 access to your Google account (other profiles signed in with the same client \
+                 and account need to sign in again)."
+            )),
+            Err(err) => ui.say(&format!("Warning: {err}")),
+        }
+    }
+    match store.delete(profile) {
+        Ok(()) if forget => ui.say(&format!(
+            "Google sign-in of profile `{profile}` removed from the system keychain."
+        )),
+        Ok(()) => ui.say(&format!(
+            "Google sign-in of profile `{profile}` removed from the system keychain. The OAuth \
+             client keeps access to your Google account until you remove it at \
+             https://myaccount.google.com/connections or run `auth logout --forget`."
+        )),
+        Err(AuthError::NotFound { .. }) => ui.say(&format!(
+            "No Google sign-in stored for profile `{profile}`."
+        )),
+        Err(err) => return Err(err.into()),
+    }
+    forget_settings(repo, ui, profile, forget)
+}
+
+/// `--forget`: удаляет настройки профиля из `profiles.toml`.
+fn forget_settings(
+    repo: &ProfileRepo,
+    ui: &mut dyn Ui,
+    profile: &str,
+    forget: bool,
+) -> anyhow::Result<()> {
     if forget {
         if repo.remove(profile)? {
             ui.say(&format!(
@@ -393,7 +707,7 @@ mod tests {
     use super::*;
     use crate::browser::{BrowserDecision, SkipReason};
     use crate::profiles::DEFAULT_PROFILE;
-    use crate::testing::{generated_key, generated_key_json};
+    use crate::testing::{generated_key, generated_key_json, service_account};
     use crate::ui::testing::ScriptedUi;
     use crate::verify::CHECK_PATH;
     use crate::verify::testing::FakeVerifier;
@@ -411,6 +725,10 @@ mod tests {
             },
             key_file: None,
             key_stdin: false,
+            impersonate: None,
+            gcloud: None,
+            oauth_client: None,
+            oauth_scopes: Vec::new(),
             packages: Vec::new(),
             reports_bucket: None,
             no_verify: false,
@@ -588,7 +906,9 @@ mod tests {
         assert_eq!(value["key_stored"], json!(true));
 
         let mut ui = ScriptedUi::default();
-        logout(&s.store, &s.repo, &mut ui, "ci", false).unwrap();
+        logout(&s.store, &s.repo, &mut ui, "ci", false)
+            .await
+            .unwrap();
         assert!(!s.store.contains("ci").unwrap());
         assert!(s.repo.get("ci").unwrap().is_some());
         let mut ui = ScriptedUi::default();
@@ -615,7 +935,9 @@ mod tests {
 
         // Повторный logout — не ошибка; --forget удаляет настройки.
         let mut ui = ScriptedUi::default();
-        logout(&s.store, &s.repo, &mut ui, "ci", true).unwrap();
+        logout(&s.store, &s.repo, &mut ui, "ci", true)
+            .await
+            .unwrap();
         assert!(ui.text().contains("No service account key stored"));
         assert_eq!(s.repo.get("ci").unwrap(), None);
     }
@@ -785,6 +1107,304 @@ mod tests {
         assert!(format!("{err:#}").contains("pass --key-file"), "{err:#}");
     }
 
+    /// Вход под своим Google-аккаунтом: без браузера (вставленный адрес), статус, выход.
+    #[tokio::test]
+    async fn oauth_login_status_logout() {
+        use wiremock::matchers::body_string_contains;
+
+        use crate::oauth_login::testing::PasteUi;
+        use crate::testing::oauth_client_file;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=authorization_code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "ya29.login-token",
+                "expires_in": 3599,
+                "refresh_token": "test-refresh-from-login",
+                "scope": play_console_api::oauth::SCOPES.join(" "),
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/revoke"))
+            .and(body_string_contains("token=test-refresh-from-login"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoints = TokenEndpoints {
+            token_url: Some(format!("{}/token", server.uri())),
+            revoke_url: Some(format!("{}/revoke", server.uri())),
+            auth_url: Some(format!("{}/auth", server.uri())),
+        };
+        let s = setup();
+        let client_file = s.dir.path().join("client_secret_test.json");
+        fs::write(&client_file, oauth_client_file()).unwrap();
+        // Ключ, сохранённый раньше, заменяется входом через OAuth-клиент.
+        s.store.set("me", &generated_key("test-project")).unwrap();
+        let oauth_args = LoginArgs {
+            oauth_client: Some(client_file.clone()),
+            no_browser: true,
+            ..args("me")
+        };
+        let mut ui = PasteUi(ScriptedUi::default());
+        login_with(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut ui,
+            &oauth_args,
+            ask(),
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        let out = ui.0.text();
+        assert!(out.contains("Sign-in works"), "{out}");
+        assert!(out.contains("Google sign-in replaced"), "{out}");
+        assert!(!out.contains("test-refresh-from-login"), "{out}");
+        assert!(!out.contains("test-client-secret"), "{out}");
+        let stored = s.store.get_user("me").unwrap();
+        assert_eq!(stored.scopes(), play_console_api::oauth::SCOPES);
+        let saved = s.repo.get("me").unwrap().unwrap();
+        assert_eq!(saved.kind, ProfileKind::Oauth);
+        assert_eq!(saved.client_email, None);
+        let file = fs::read_to_string(s.repo.path()).unwrap();
+        assert!(file.contains("type = \"oauth\""), "{file}");
+        assert!(!file.contains("refresh"), "{file}");
+        assert!(!file.contains("secret"), "{file}");
+
+        let mut ui = ScriptedUi::default();
+        status(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut ui,
+            &status_args("me", true, false),
+        )
+        .await
+        .unwrap();
+        let out = ui.text();
+        assert!(
+            out.contains("Sign-in:         your Google account"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Account:         your Google account (OAuth client 123456***"),
+            "{out}"
+        );
+        assert!(out.contains("Scopes:          androidpublisher"), "{out}");
+        assert!(out.contains("Check:           ok"), "{out}");
+        let mut ui = ScriptedUi::default();
+        status::<FakeVerifier>(
+            &s.store,
+            &s.repo,
+            None,
+            &mut ui,
+            &status_args("me", false, true),
+        )
+        .await
+        .unwrap();
+        let value: Value = serde_json::from_str(&ui.text()).unwrap();
+        assert_eq!(value["type"], json!("oauth"));
+        assert_eq!(value["ready"], json!(true));
+        assert_eq!(value["oauth_scopes"].as_array().unwrap().len(), 4);
+        assert!(!ui.text().contains("test-refresh"), "{}", ui.text());
+
+        // Без --forget вход только удаляется из хранилища, без отзыва.
+        let mut ui = ScriptedUi::default();
+        logout_with(&s.store, &s.repo, &mut ui, "me", false, &endpoints)
+            .await
+            .unwrap();
+        assert!(ui.text().contains("keeps access"), "{}", ui.text());
+        assert!(!s.store.contains("me").unwrap());
+        let err = status::<FakeVerifier>(
+            &s.store,
+            &s.repo,
+            None,
+            &mut ScriptedUi::default(),
+            &status_args("me", false, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--oauth-client"), "{err}");
+
+        // С --forget вход отзывается в Google и профиль удаляется.
+        s.store.set_user("me", &stored).unwrap();
+        let mut ui = ScriptedUi::default();
+        logout_with(&s.store, &s.repo, &mut ui, "me", true, &endpoints)
+            .await
+            .unwrap();
+        assert!(ui.text().contains("revoked"), "{}", ui.text());
+        assert!(!s.store.contains("me").unwrap());
+        assert_eq!(s.repo.get("me").unwrap(), None);
+
+        // Тихий режим не подходит: нужен браузер и терминал.
+        let silent = LoginArgs {
+            silent: true,
+            ..oauth_args.clone()
+        };
+        let err = login_with(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut SilentUi,
+            &silent,
+            ask(),
+            &endpoints,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--silent"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn gcloud_login_status_logout() {
+        let s = setup();
+        let gcloud = s.dir.path().join("gcloud");
+        fs::write(&gcloud, "").unwrap();
+        // Ключ, оставшийся от прежнего входа, удаляется после записи профиля.
+        s.store.set("work", &generated_key("test-project")).unwrap();
+        let gcloud_args = LoginArgs {
+            impersonate: Some(service_account("test-project")),
+            gcloud: Some(gcloud.clone()),
+            packages: vec!["com.example.app".into()],
+            ..args("work")
+        };
+        let mut ui = ScriptedUi::default();
+        login(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut ui,
+            &gcloud_args,
+            ask(),
+        )
+        .await
+        .unwrap();
+        let out = ui.text();
+        assert!(ui.questions.is_empty(), "{:?}", ui.questions);
+        assert!(out.contains("through gcloud impersonation"), "{out}");
+        assert!(out.contains("Impersonation works"), "{out}");
+        assert!(
+            out.contains("Removed the credentials stored earlier"),
+            "{out}"
+        );
+        assert!(!s.store.contains("work").unwrap());
+        let saved = s.repo.get("work").unwrap().unwrap();
+        assert_eq!(saved.kind, ProfileKind::Gcloud);
+        assert_eq!(saved.gcloud.as_deref(), Some(gcloud.as_path()));
+        assert_eq!(saved.project_id.as_deref(), Some("test-project"));
+        assert_eq!(saved.packages, ["com.example.app"]);
+        let file = fs::read_to_string(s.repo.path()).unwrap();
+        assert!(file.contains("type = \"gcloud\""), "{file}");
+
+        let mut ui = ScriptedUi::default();
+        status(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut ui,
+            &status_args("work", true, false),
+        )
+        .await
+        .unwrap();
+        let out = ui.text();
+        assert!(
+            out.contains("Sign-in:         gcloud impersonation"),
+            "{out}"
+        );
+        assert!(out.contains("Service account: pu***@test-project"), "{out}");
+        assert!(out.contains("Key:             none needed"), "{out}");
+        assert!(out.contains("Check:           ok"), "{out}");
+        let mut ui = ScriptedUi::default();
+        status::<FakeVerifier>(
+            &s.store,
+            &s.repo,
+            None,
+            &mut ui,
+            &status_args("work", false, true),
+        )
+        .await
+        .unwrap();
+        let value: Value = serde_json::from_str(&ui.text()).unwrap();
+        assert_eq!(value["type"], json!("gcloud"));
+        assert_eq!(value["key_stored"], json!(false));
+        assert_eq!(value["ready"], json!(true));
+
+        // Не тот проект — ничего не сохраняется; адрес пользователя — ошибка сразу.
+        for (email, expected) in [
+            (service_account("other-project"), "Nothing was saved"),
+            ("someone@example.com".to_owned(), "not a service account"),
+        ] {
+            let bad = LoginArgs {
+                impersonate: Some(email),
+                gcloud: Some(gcloud.clone()),
+                ..args("bad")
+            };
+            let err = login(
+                &s.store,
+                &s.repo,
+                Some(&verifier()),
+                &mut ScriptedUi::default(),
+                &bad,
+                ask(),
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+            assert!(s.repo.get("bad").unwrap().is_none());
+        }
+        let missing = LoginArgs {
+            impersonate: Some(service_account("test-project")),
+            gcloud: Some(s.dir.path().join("missing")),
+            ..args("bad")
+        };
+        let err = login::<FakeVerifier>(
+            &s.store,
+            &s.repo,
+            None,
+            &mut ScriptedUi::default(),
+            &missing,
+            ask(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("is not a file"), "{err}");
+
+        // gcloud пропал — профиль не готов.
+        fs::remove_file(&gcloud).unwrap();
+        let err = status::<FakeVerifier>(
+            &s.store,
+            &s.repo,
+            None,
+            &mut ScriptedUi::default(),
+            &status_args("work", false, false),
+        )
+        .await
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("gcloud not found"), "{text}");
+        assert!(
+            text.contains("--impersonate <SERVICE_ACCOUNT_EMAIL>"),
+            "{text}"
+        );
+
+        let mut ui = ScriptedUi::default();
+        logout(&s.store, &s.repo, &mut ui, "work", true)
+            .await
+            .unwrap();
+        let out = ui.text();
+        assert!(
+            out.contains("nothing is stored in the system keychain"),
+            "{out}"
+        );
+        assert!(s.repo.get("work").unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn failures_store_nothing() {
         let s = setup();
@@ -936,7 +1556,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            ui.text().contains("the service account sees 1 app"),
+            ui.text().contains("the account sees 1 app"),
             "{}",
             ui.text()
         );

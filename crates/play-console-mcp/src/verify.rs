@@ -1,5 +1,8 @@
-//! Проверка ключа сервисного аккаунта: пробное получение access token и запрос
-//! `GET /v1beta1/apps:search` к Play Developer Reporting API через общий исполнитель.
+//! Проверка учётных данных профиля (ключ сервисного аккаунта, gcloud impersonation, вход
+//! через OAuth-клиент):
+//! пробное получение access token и запрос `GET /v1beta1/apps:search` к Play Developer
+//! Reporting API через общий исполнитель. Источник токенов — тот же, что у `serve`
+//! ([`crate::credentials::token_source`]).
 //!
 //! Токен получается в памяти только на время проверки; ни он, ни ключ не попадают в
 //! вывод. Из ответа берётся только число приложений, без их имён.
@@ -13,8 +16,10 @@ use play_console_api::executor::{
     ApiClient, ApiError, ApiRequest, ClientConfig, PLAYDEVELOPERREPORTING, ResponseBody,
     RetryPolicy, ServiceHosts,
 };
-use play_console_api::oauth::{SCOPES, TokenError, TokenSource};
-use play_console_api::{CachedTokens, HttpMethod, ServiceAccountFetcher, ServiceAccountKey};
+use play_console_api::oauth::{SCOPES, TokenError};
+use play_console_api::{HttpMethod, ServiceAccountKey};
+
+use crate::credentials::{Credentials, TokenEndpoints, token_source_with};
 
 /// Метод discovery проверочного запроса.
 const CHECK_OPERATION: &str = "playdeveloperreporting.apps.search";
@@ -60,22 +65,32 @@ impl fmt::Display for CheckOutcome {
             self.status
         )?;
         match (self.apps, self.more) {
-            (count, true) => write!(f, "the service account sees more than {count} apps"),
-            (1, false) => write!(f, "the service account sees 1 app"),
-            (count, false) => write!(f, "the service account sees {count} apps"),
+            (count, true) => write!(f, "the account sees more than {count} apps"),
+            (1, false) => write!(f, "the account sees 1 app"),
+            (count, false) => write!(f, "the account sees {count} apps"),
         }
     }
 }
 
-/// Проверка ключа. В тестах подменяется, чтобы не ходить в сеть.
+/// Проверка учётных данных. В тестах подменяется, чтобы не ходить в сеть.
 pub trait KeyVerifier {
     async fn check(&self, key: &ServiceAccountKey) -> anyhow::Result<CheckOutcome>;
+
+    /// Проверка учётных данных любого типа; по умолчанию поддерживается только ключ.
+    async fn check_credentials(&self, credentials: &Credentials) -> anyhow::Result<CheckOutcome> {
+        match credentials {
+            Credentials::ServiceAccount(key) => self.check(key).await,
+            Credentials::Gcloud(_) | Credentials::OAuth(_) => {
+                Err(anyhow!("this check supports only service account keys"))
+            }
+        }
+    }
 }
 
 /// Проверка через настоящие сервер токенов и Reporting API (или их подмену на loopback).
 #[derive(Debug, Clone)]
 pub struct ApiVerifier {
-    token_url: Option<String>,
+    endpoints: TokenEndpoints,
     services: ServiceHosts,
 }
 
@@ -83,7 +98,7 @@ impl ApiVerifier {
     /// Проверка через настоящий Google.
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
-            token_url: None,
+            endpoints: TokenEndpoints::default(),
             services: ServiceHosts::defaults()?,
         })
     }
@@ -92,7 +107,11 @@ impl ApiVerifier {
     #[cfg(test)]
     pub fn with_base_url(base: &str) -> anyhow::Result<Self> {
         Ok(Self {
-            token_url: Some(format!("{base}/token")),
+            endpoints: TokenEndpoints {
+                token_url: Some(format!("{base}/token")),
+                revoke_url: Some(format!("{base}/revoke")),
+                auth_url: Some(format!("{base}/auth")),
+            },
             services: ServiceHosts::all_at(base)?,
         })
     }
@@ -100,20 +119,23 @@ impl ApiVerifier {
 
 impl KeyVerifier for ApiVerifier {
     async fn check(&self, key: &ServiceAccountKey) -> anyhow::Result<CheckOutcome> {
-        let mut fetcher = ServiceAccountFetcher::new(key.clone(), SCOPES)?;
-        if let Some(url) = &self.token_url {
-            fetcher = fetcher.with_token_url(url)?;
-        }
-        let tokens = Arc::new(CachedTokens::new(fetcher));
+        self.check_credentials(&Credentials::ServiceAccount(key.clone()))
+            .await
+    }
+
+    async fn check_credentials(&self, credentials: &Credentials) -> anyhow::Result<CheckOutcome> {
+        let tokens = token_source_with(credentials, SCOPES, &self.endpoints)
+            .map_err(|err| describe_token_failure(&err, credentials))?;
         // Сначала токен отдельно: так отказ сервера токенов не путается с отказом API.
         tokens
             .token()
             .await
-            .map_err(|err| describe_token_failure(&err))?;
+            .map_err(|err| describe_token_failure(&err, credentials))?;
 
         let config = ClientConfig {
             services: self.services.clone(),
-            tokens: Some(tokens),
+            tokens: Some(Arc::clone(&tokens)),
+            service_tokens: Default::default(),
             timeout: CHECK_TIMEOUT,
             max_response_bytes: 1024 * 1024,
             retry: RetryPolicy {
@@ -127,7 +149,7 @@ impl KeyVerifier for ApiVerifier {
         let response = client
             .execute(request)
             .await
-            .map_err(|err| describe_failure(&err, key))?;
+            .map_err(|err| describe_failure(&err, credentials))?;
         let apps = match &response.body {
             ResponseBody::Json(body) => body
                 .get("apps")
@@ -143,17 +165,30 @@ impl KeyVerifier for ApiVerifier {
     }
 }
 
-fn describe_token_failure(err: &TokenError) -> anyhow::Error {
-    match err {
-        TokenError::Transport(_) => anyhow!("{err}"),
-        _ => anyhow!("could not get an access token for the service account: {err}"),
+fn describe_token_failure(err: &TokenError, credentials: &Credentials) -> anyhow::Error {
+    match (err, credentials) {
+        (TokenError::Transport(_), _) => anyhow!("{err}"),
+        (_, Credentials::ServiceAccount(_)) => {
+            anyhow!("could not get an access token for the service account: {err}")
+        }
+        (_, Credentials::Gcloud(_)) => {
+            anyhow!("could not get an access token through gcloud impersonation: {err}")
+        }
+        (_, Credentials::OAuth(_)) => {
+            anyhow!("could not get an access token for your Google account: {err}")
+        }
     }
 }
 
 /// Понятная ошибка проверки. Тексты исполнителя уже без токена.
-fn describe_failure(err: &ApiError, key: &ServiceAccountKey) -> anyhow::Error {
+fn describe_failure(err: &ApiError, credentials: &Credentials) -> anyhow::Error {
     let request = check_request();
-    let project = key.project_id().as_str();
+    let project = credentials
+        .project()
+        .unwrap_or_else(|| "of the service account".to_owned());
+    if let Credentials::OAuth(credential) = credentials {
+        return describe_oauth_failure(err, credential.client().project_id());
+    }
     match err.http() {
         Some(http)
             if http.has_reason("SERVICE_DISABLED") || http.has_reason("accessNotConfigured") =>
@@ -171,11 +206,47 @@ fn describe_failure(err: &ApiError, key: &ServiceAccountKey) -> anyhow::Error {
              {} in Play Console (Users and permissions > Invite new users) and grant it access \
              to the apps; also enable the Google Play Android Developer API and the Google Play \
              Developer Reporting API in Google Cloud project `{project}`. Details: {err}",
-            key.client_email().masked()
+            credentials.masked_account()
         ),
         Some(http) if http.status == 401 => anyhow!(
             "Google rejected the access token of the service account ({request}: HTTP 401). \
              Check that the service account and its key are enabled. Details: {err}"
+        ),
+        _ => anyhow!("{request} failed: {err}"),
+    }
+}
+
+/// Понятная ошибка проверки входа через OAuth-клиент: доступ даёт приглашение вашего
+/// Google-аккаунта в Play Console, а API включаются в проекте OAuth-клиента.
+fn describe_oauth_failure(err: &ApiError, project: Option<&str>) -> anyhow::Error {
+    let request = check_request();
+    let project = project.map_or_else(
+        || "of the OAuth client".to_owned(),
+        |project| format!("`{project}`"),
+    );
+    match err.http() {
+        Some(http)
+            if http.has_reason("SERVICE_DISABLED") || http.has_reason("accessNotConfigured") =>
+        {
+            anyhow!(
+                "the Google Play Developer Reporting API is not enabled in Google Cloud project \
+                 {project} of the OAuth client ({request}: HTTP {}). Enable the Google Play \
+                 Android Developer API and the Google Play Developer Reporting API in that \
+                 project (APIs & Services > Library), wait a few minutes and try again. \
+                 Details: {err}",
+                http.status
+            )
+        }
+        Some(http) if http.status == 403 => anyhow!(
+            "your Google account has no access to Play Console through this OAuth client \
+             ({request}: HTTP 403). Sign in with a Google account that is a user of the Play \
+             Console developer account, and enable the Google Play Android Developer API and \
+             the Google Play Developer Reporting API in Google Cloud project {project}. \
+             Details: {err}"
+        ),
+        Some(http) if http.status == 401 => anyhow!(
+            "Google rejected the access token of your Google account ({request}: HTTP 401). \
+             Sign in again. Details: {err}"
         ),
         _ => anyhow!("{request} failed: {err}"),
     }
@@ -193,7 +264,15 @@ pub mod testing {
 
     impl KeyVerifier for FakeVerifier {
         async fn check(&self, key: &ServiceAccountKey) -> anyhow::Result<CheckOutcome> {
-            if key.project_id().as_str() == self.valid_project {
+            self.check_credentials(&Credentials::ServiceAccount(key.clone()))
+                .await
+        }
+
+        async fn check_credentials(
+            &self,
+            credentials: &Credentials,
+        ) -> anyhow::Result<CheckOutcome> {
+            if credentials.project().as_deref() == Some(self.valid_project.as_str()) {
                 Ok(CheckOutcome {
                     status: 200,
                     apps: 2,
@@ -263,8 +342,8 @@ mod tests {
         );
         assert_eq!(
             outcome.to_string(),
-            "access token issued; GET /v1beta1/apps:search returned HTTP 200, the service \
-             account sees more than 2 apps"
+            "access token issued; GET /v1beta1/apps:search returned HTTP 200, the account \
+             sees more than 2 apps"
         );
     }
 
@@ -322,6 +401,108 @@ mod tests {
         assert!(err.contains("invalid_grant"), "{err}");
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.url.path() == "/token"));
+    }
+
+    /// gcloud impersonation: токен печатает поддельный gcloud, ключа нет.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checks_gcloud_impersonation() {
+        use crate::credentials::GcloudAccount;
+        use crate::testing::{fake_gcloud, service_account};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(CHECK_PATH))
+            .respond_with(|req: &Request| {
+                let auth = req.headers.get("authorization").unwrap().to_str().unwrap();
+                assert_eq!(auth, "Bearer ya29.gcloud-verify-token");
+                ResponseTemplate::new(200).set_body_json(json!({"apps": [{"name": "apps/a"}]}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let credentials = Credentials::Gcloud(GcloudAccount {
+            service_account: service_account("test-project"),
+            gcloud: fake_gcloud(dir.path(), "ya29.gcloud-verify-token"),
+        });
+        let verifier = ApiVerifier::with_base_url(&server.uri()).unwrap();
+        let outcome = verifier.check_credentials(&credentials).await.unwrap();
+        assert_eq!(outcome.apps, 1);
+        // gcloud получил все области сервера одним аргументом.
+        let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+        assert!(
+            args.contains(&format!("--scopes={}", SCOPES.join(","))),
+            "{args}"
+        );
+        // Токена в сервере токенов не просили.
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.url.path() == CHECK_PATH));
+
+        // Нет gcloud — понятная ошибка до запроса к API.
+        let missing = Credentials::Gcloud(GcloudAccount {
+            service_account: service_account("test-project"),
+            gcloud: dir.path().join("missing"),
+        });
+        let err = verifier.check_credentials(&missing).await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("through gcloud impersonation"), "{text}");
+        assert!(text.contains("was not found"), "{text}");
+    }
+
+    /// Вход через OAuth-клиент: токен по refresh token, подсказки про Google-аккаунт.
+    #[tokio::test]
+    async fn checks_oauth_sign_ins() {
+        use wiremock::matchers::body_string_contains;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=test-refresh-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "ya29.user-verify-token",
+                "expires_in": 3599,
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(CHECK_PATH))
+            .respond_with(|req: &Request| {
+                let auth = req.headers.get("authorization").unwrap().to_str().unwrap();
+                assert_eq!(auth, "Bearer ya29.user-verify-token");
+                ResponseTemplate::new(200).set_body_json(json!({"apps": [{"name": "apps/a"}]}))
+            })
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(CHECK_PATH))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"error": {
+                "code": 403, "message": "The caller does not have permission",
+                "status": "PERMISSION_DENIED"
+            }})))
+            .mount(&server)
+            .await;
+        let verifier = ApiVerifier::with_base_url(&server.uri()).unwrap();
+        let credentials = Credentials::OAuth(crate::testing::user_credential(SCOPES));
+        let outcome = verifier.check_credentials(&credentials).await.unwrap();
+        assert_eq!(outcome.apps, 1);
+        let err = verifier
+            .check_credentials(&credentials)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("your Google account has no access"), "{err}");
+        assert!(!err.contains("ya29"), "{err}");
+
+        // Вход без нужных областей — ошибка до сети.
+        let narrow = Credentials::OAuth(crate::testing::user_credential(&SCOPES[..1]));
+        let err = format!(
+            "{:#}",
+            verifier.check_credentials(&narrow).await.unwrap_err()
+        );
+        assert!(err.contains("--oauth-scope"), "{err}");
     }
 
     #[tokio::test]

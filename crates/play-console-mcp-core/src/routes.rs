@@ -245,8 +245,8 @@ fn match_part(part: &str, segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use play_console_api::executor::{
-        ANDROIDPUBLISHER, GAMES_CONFIGURATION, GAMES_MANAGEMENT, PLAYCUSTOMAPP,
-        PLAYDEVELOPERREPORTING,
+        ANDROIDPUBLISHER, FIREBASE_APP_DISTRIBUTION, GAMES_CONFIGURATION, GAMES_MANAGEMENT,
+        PLAYCUSTOMAPP, PLAYDEVELOPERREPORTING,
     };
 
     use super::*;
@@ -420,6 +420,11 @@ mod tests {
             ("/games/v1configuration/achievements/1", GAMES_CONFIGURATION),
             ("/games/v1management/scores/reset", GAMES_MANAGEMENT),
             ("/playcustomapp/v1/accounts/1/customApps", PLAYCUSTOMAPP),
+            (
+                "/v1/projects/1/apps/1:1:android:a/releases",
+                FIREBASE_APP_DISTRIBUTION,
+            ),
+            ("/v1/projects/1/testers", FIREBASE_APP_DISTRIBUTION),
         ] {
             assert_eq!(service_for_path(path), Some(service), "{path}");
         }

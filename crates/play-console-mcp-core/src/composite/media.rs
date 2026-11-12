@@ -86,6 +86,7 @@ pub(crate) async fn upload(
 pub(crate) fn upload_summary(outcome: &UploadOutcome) -> Value {
     let protocol = match outcome.protocol {
         UploadProtocol::Resumable => "resumable",
+        UploadProtocol::Raw => "raw",
         _ => "simple",
     };
     let mut summary = json!({

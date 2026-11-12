@@ -15,6 +15,7 @@ fn client(server: &MockServer) -> ApiClient {
     ApiClient::new(ClientConfig {
         services: ServiceHosts::all_at(&server.uri()).unwrap(),
         tokens: Some(Arc::new(StaticToken::new("test-access-token"))),
+        service_tokens: Default::default(),
         timeout: Duration::from_secs(5),
         max_response_bytes: 16,
         retry: RetryPolicy {

@@ -28,6 +28,7 @@ fn client(server: &MockServer) -> ApiClient {
     ApiClient::new(ClientConfig {
         services: ServiceHosts::all_at(&server.uri()).unwrap(),
         tokens: Some(Arc::new(StaticToken::new("ya29.test-upload-token"))),
+        service_tokens: Default::default(),
         timeout: Duration::from_secs(5),
         max_response_bytes: 64 * 1024,
         retry: RetryPolicy {
@@ -552,5 +553,87 @@ async fn checks_before_any_request() {
     .unwrap_err();
     assert!(err.to_string().contains("does not accept"), "{err}");
 
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// Ответ 401 на первую попытку, затем операция загрузки: проверяет, что после повтора
+/// файл отправляется заново целиком.
+struct UnauthorizedOnce {
+    calls: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Respond for UnauthorizedOnce {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push(request.body.clone());
+        if calls.len() == 1 {
+            ResponseTemplate::new(401)
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({"name": "operations/op1"}))
+        }
+    }
+}
+
+#[tokio::test]
+async fn raw_upload_streams_the_file_with_its_name() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = file_of(&dir, "app release.apk", 700 * KIB);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let route = "/upload/v1/projects/1/apps/1%3A1%3Aandroid%3Aabc/releases:upload";
+    Mock::given(method("POST"))
+        .and(path(route))
+        .and(header("x-goog-upload-protocol", "raw"))
+        .and(header("x-goog-upload-file-name", "app%20release.apk"))
+        .and(header("content-type", OCTET_STREAM))
+        .and(header("content-length", (700 * KIB).to_string().as_str()))
+        .and(|request: &Request| request.url.query().is_none())
+        .respond_with(UnauthorizedOnce {
+            calls: calls.clone(),
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    let def = spec::find_excluded("firebaseappdistribution.media.upload")
+        .and_then(|op| op.media_upload)
+        .unwrap();
+    let request = UploadRequest::new(
+        "firebaseappdistribution",
+        &def,
+        |name| (name == "app").then(|| "projects/1/apps/1:1:android:abc".to_owned()),
+        &file,
+        OCTET_STREAM,
+    )
+    .unwrap();
+    let options = UploadOptions {
+        protocol: UploadProtocol::Raw,
+        ..options(256)
+    };
+    let outcome = client(&server).upload(request, &options).await.unwrap();
+    assert_eq!(outcome.protocol, UploadProtocol::Raw);
+    assert_eq!(outcome.bytes, 700 * KIB as u64);
+    assert_eq!(outcome.sha256, sha256_file(&file).await.unwrap().0);
+    assert_eq!(
+        outcome.response.body,
+        ResponseBody::Json(json!({"name": "operations/op1"}))
+    );
+    let data = std::fs::read(&file).unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|body| *body == data));
+}
+
+#[tokio::test]
+async fn raw_upload_takes_no_metadata() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = file_of(&dir, "app.aab", 10);
+    let request = bundle_upload(&file).with_metadata(json!({"a": 1}));
+    let options = UploadOptions {
+        protocol: UploadProtocol::Raw,
+        ..UploadOptions::default()
+    };
+    let err = client(&server).upload(request, &options).await.unwrap_err();
+    assert!(matches!(err, ApiError::InvalidRequest(_)), "{err}");
     assert!(server.received_requests().await.unwrap().is_empty());
 }

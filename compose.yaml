@@ -1,0 +1,50 @@
+# Пример запуска play-console-mcp в HTTP-режиме (docs/http.md).
+#
+#   docker compose up --build -d
+#   curl http://127.0.0.1:8768/health
+#
+# Рядом с этим файлом нужны:
+#   tokens.toml          — SHA-256 токенов доступа клиентов (сами токены здесь не хранятся);
+#   secrets/service-account.json — JSON-ключ сервисного аккаунта; владелец — uid 10001
+#                          (пользователь контейнера), права 0600 или 0400:
+#                            sudo chown 10001 secrets/service-account.json
+#                            chmod 600 secrets/service-account.json
+# Ключ в образ не попадает и наружу не отдаётся: клиенты MCP приходят только со
+# своими токенами доступа в заголовке Authorization.
+services:
+  play-console-mcp:
+    build: .
+    image: play-console-mcp:local
+    # Флаги serve: уровень доступа сервера (потолок для токенов), наборы по умолчанию и
+    # т. п. добавляйте сюда, например --allow-write или --toolsets apps,releases.
+    # --allowed-host play-console-mcp — для других контейнеров этой сети, которые
+    # обращаются к серверу по имени сервиса (http://play-console-mcp:8768/mcp).
+    command:
+      - serve
+      - --http
+      - --listen
+      - 0.0.0.0:8768
+      - --allowed-host
+      - play-console-mcp
+      - --access-tokens
+      - /etc/play-console-mcp/tokens.toml
+      - --key-file
+      - /run/secrets/play-console-key
+    ports:
+      # Только loopback хоста. Для доступа с других машин поставьте перед сервером
+      # reverse proxy с TLS и добавьте его имя через --allowed-host.
+      - "127.0.0.1:8768:8768"
+    volumes:
+      - ./tokens.toml:/etc/play-console-mcp/tokens.toml:ro
+    secrets:
+      - play-console-key
+    environment:
+      RUST_LOG: warn
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+secrets:
+  play-console-key:
+    file: ./secrets/service-account.json

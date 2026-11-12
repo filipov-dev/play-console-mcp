@@ -24,6 +24,7 @@
 | Google Play Developer Reporting API | Android vitals, список доступных приложений (`search_apps`), проверка ключа в `auth login` и `connect`. | [playdeveloperreporting.googleapis.com](https://console.cloud.google.com/apis/library/playdeveloperreporting.googleapis.com) |
 | Google Play Games Services Publishing API, Google Play Games Services Management API | Только для набора `games`. | [gamesconfiguration.googleapis.com](https://console.cloud.google.com/apis/library/gamesconfiguration.googleapis.com), [gamesmanagement.googleapis.com](https://console.cloud.google.com/apis/library/gamesmanagement.googleapis.com) |
 | Google Play Custom App Publishing API | Только для приватных приложений Managed Google Play (`create_account_custom_app`). | [playcustomapp.googleapis.com](https://console.cloud.google.com/apis/library/playcustomapp.googleapis.com) |
+| Firebase App Distribution API | Только для набора `firebase-distribution`; включается в проекте Firebase ([Firebase App Distribution](#firebase-app-distribution)). | [firebaseappdistribution.googleapis.com](https://console.cloud.google.com/apis/library/firebaseappdistribution.googleapis.com) |
 
 Отчёты из облачного хранилища Play Console (`report_download`) читаются через Cloud Storage JSON API: в новых проектах он обычно уже включён.
 
@@ -50,7 +51,76 @@
 - **Создать проект вне организации** (No organization), если правила компании это допускают.
 - Политика `iam.serviceAccountKeyExpiryHours` ограничивает срок жизни ключей: тогда ключ придётся периодически пересоздавать и сохранять заново (`auth login`).
 
-Вход без JSON-ключа (через `gcloud` с имперсонацией сервисного аккаунта или Workload Identity) в этой версии не поддерживается: серверу нужен JSON-ключ в системном хранилище.
+- **Обойтись без ключа**: [вход через gcloud impersonation](#вход-без-ключа-gcloud-impersonation) — сервисный аккаунт тот же, но токены для него выдаёт Google Cloud CLI, в которую вы вошли своим аккаунтом. Политика запрета ключей на это не влияет.
+
+## Вход без ключа: gcloud impersonation
+
+Сервер может получать токены сервисного аккаунта без JSON-ключа: вы входите в Google Cloud CLI своим аккаунтом Google, а gcloud выпускает короткий токен от имени сервисного аккаунта (impersonation). Файла ключа нет ни на диске, ни в системном хранилище; права в Google Play по-прежнему определяет приглашение сервисного аккаунта в Play Console.
+
+Что нужно один раз:
+
+1. [Проект и API](#проект-google-cloud-и-api), [сервисный аккаунт](#сервисный-аккаунт-и-json-ключ) без ключа (шаг с JSON-ключом пропустите) и [приглашение в Play Console](#приглашение-в-play-console) — как обычно.
+2. Включить в проекте сервисного аккаунта IAM Service Account Credentials API ([iamcredentials.googleapis.com](https://console.cloud.google.com/apis/library/iamcredentials.googleapis.com)): через него gcloud получает токены.
+3. Выдать вашему аккаунту Google роль Service Account Token Creator (`roles/iam.serviceAccountTokenCreator`) на этом сервисном аккаунте: IAM & Admin → Service accounts → аккаунт → Principals with access → Grant access, или командой
+
+   ```bash
+   gcloud iam service-accounts add-iam-policy-binding publisher@my-project.iam.gserviceaccount.com \
+       --member=user:you@example.com --role=roles/iam.serviceAccountTokenCreator
+   ```
+
+   Роль на проекте целиком тоже работает, но даёт право выпускать токены всех сервисных аккаунтов проекта. Роль начинает действовать через несколько минут.
+4. Установить [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) и войти: `gcloud auth login`.
+
+Затем создайте профиль (или сразу подключите сервер к клиенту):
+
+```bash
+play-console-mcp auth login --impersonate publisher@my-project.iam.gserviceaccount.com
+play-console-mcp connect claude-code --impersonate publisher@my-project.iam.gserviceaccount.com
+```
+
+- Команда находит gcloud в `PATH` (или берёт `--gcloud <путь>`), получает через него токен и выполняет `GET /v1beta1/apps:search`; без проверки — `--no-verify`. Если проверка не прошла, ничего не сохраняется.
+- В `profiles.toml` записываются `type = "gcloud"`, адрес сервисного аккаунта (`client_email`), проект и абсолютный путь к gcloud: MCP-клиент может запустить сервер с другим `PATH`. В системное хранилище ничего не пишется; ключ, сохранённый в этом профиле раньше, удаляется.
+- Сервер запускает `gcloud auth print-access-token --impersonate-service-account=<адрес> --scopes=<области> --format=json` при первом запросе к API и затем, когда токен подходит к концу (токен живёт около часа, gcloud кэширует его сам). gcloud запускается без оболочки, без ввода и с таймаутом 60 секунд; файлы gcloud (`~/.config/gcloud`) сервер не читает.
+- Сервер работает, пока действует ваш вход в gcloud. Если организация требует периодически входить заново, сервер вернёт ошибку с подсказкой `gcloud auth login`.
+- `key exec` для такого профиля недоступен: ключа нет. Программы, которым нужен доступ, запускайте с той же impersonation (`gcloud --impersonate-service-account=…`).
+
+Частые ошибки — в [Решении проблем](troubleshooting.md#gcloud-impersonation).
+
+## Вход под своим Google-аккаунтом: свой OAuth-клиент
+
+Без сервисного аккаунта сервер может работать от имени вашего собственного аккаунта Google — того, которым вы входите в Play Console. Права в Google Play тогда — ваши права пользователя кабинета. Для этого нужен свой OAuth-клиент в вашем проекте Google Cloud: у `play-console-mcp` нет общего клиента, и ваши токены не проходят ни через чьи серверы.
+
+Что нужно один раз:
+
+1. [Проект Google Cloud и два API](#проект-google-cloud-и-api) — как для сервисного аккаунта. API включаются в проекте OAuth-клиента.
+2. Экран согласия: Google Cloud console → Google Auth Platform (APIs & Services → [OAuth consent screen](https://console.cloud.google.com/auth/overview)) → Get started. Тип аудитории — External (или Internal, если проект в организации Google Workspace и все пользователи из неё). Название приложения и адрес поддержки — любые свои.
+3. Пока приложение в режиме Testing, добавьте свой аккаунт в тестовые пользователи (Audience → Test users → Add users). Без этого Google ответит `access_denied`. При входе Google покажет предупреждение, что приложение не проверено: это ваше же приложение, нажмите Continue.
+4. OAuth-клиент: Google Auth Platform → Clients (APIs & Services → [Credentials](https://console.cloud.google.com/apis/credentials)) → Create client → тип **Desktop app** → Create → Download JSON. Получится файл `client_secret_….json` с объектом `installed`. Клиент типа Web application не подходит.
+
+Затем войдите:
+
+```bash
+play-console-mcp auth login --profile me --oauth-client ~/Downloads/client_secret_1234.json
+play-console-mcp connect claude-code --profile me
+```
+
+- Команда открывает страницу согласия Google в браузере (authorization code flow с PKCE). Google возвращает браузер на адрес `http://127.0.0.1:<порт>/`, который команда слушает на этой машине, и вход завершается сам. Разрешите все запрошенные доступы: если снять хотя бы одну галочку, ничего не сохраняется.
+- По SSH, без графической сессии и с `--no-browser` ссылка только печатается. Откройте её в браузере на любом устройстве; если это другая машина, страница `127.0.0.1` после входа не откроется — скопируйте её адрес из адресной строки и вставьте в терминал.
+- Без `--no-verify` команда получает access token и выполняет `GET /v1beta1/apps:search`; если проверка не прошла, ничего не сохраняется.
+- В системное хранилище записываются OAuth-клиент (client id и client secret), refresh token и выданные области; в `profiles.toml` — только `type = "oauth"` и проект клиента. Файл `client_secret_….json` после входа не нужен.
+- `connect` повторно использует такой профиль, если вход работает; создаётся он только командой `auth login --oauth-client`. `--silent` с `--oauth-client` не работает: нужен терминал и браузер.
+- `key exec` для такого профиля недоступен: ключа нет.
+
+Области входа — те же, что у сервисного аккаунта: `androidpublisher`, `playdeveloperreporting`, `games` и `devstorage.read_only`. Они фиксируются при входе: refresh token выдаёт токены только на разрешённые области. Если тот же вход нужен для других API Google, запросите их сразу флагом `--oauth-scope` (повторяемый), например `--oauth-scope https://www.googleapis.com/auth/cloud-platform`. Если позже понадобится новая область, войдите заново с нужными `--oauth-scope`: запрос токена с областью, которой нет среди разрешённых, завершается ошибкой с этой подсказкой.
+
+Срок действия входа:
+
+- Пока экран согласия в режиме **Testing**, Google выдаёт refresh token на **7 дней**: через неделю сервер вернёт ошибку `invalid_grant` с подсказкой, и нужно снова выполнить `auth login --oauth-client`. Чтобы вход не истекал, переведите приложение в режим In production (Audience → Publish app). Для личного использования проверка приложения Google не обязательна, но предупреждение о непроверенном приложении останется.
+- Вход перестаёт работать и после смены пароля аккаунта (для некоторых областей), удаления клиента или сброса его секрета, а также если вы сняли доступ на странице [Сторонние приложения и сервисы](https://myaccount.google.com/connections).
+
+Выход: `auth logout --profile me` удаляет вход из хранилища, но доступ клиента к аккаунту остаётся в Google, пока вы его не снимете. `auth logout --profile me --forget` ещё и отзывает вход в Google и удаляет профиль. Отзыв снимает доступ клиента к аккаунту целиком: другим профилям с тем же клиентом и аккаунтом нужно будет войти заново.
+
+Частые ошибки — в [Решении проблем](troubleshooting.md#вход-через-oauth-клиент).
 
 ## Приглашение в Play Console
 
@@ -86,6 +156,7 @@
 | Финансовые отчёты из бакета | `report_download` с `earnings`, `sales`, `subscriptions` и т. п. | на уровне аккаунта: View financial data, orders, and cancellation survey responses |
 | Пользователи кабинета и их права | `users` | на уровне аккаунта: Admin (all permissions) |
 | Play Games Services | `games` | права на приложение-игру (обычно Manage store presence или Admin для игры) |
+| Firebase App Distribution | `firebase-distribution`, `firebase_release_upload` | не в Play Console: роль Firebase App Distribution Admin в проекте Firebase ([Firebase App Distribution](#firebase-app-distribution)) |
 
 Отчёты из облачного хранилища (`report_download`) доступны только с правами уровня аккаунта: права на отдельные приложения к бакету отчётов доступа не дают.
 
@@ -103,6 +174,20 @@ play-console-mcp auth login --key-file ~/Downloads/service-account.json \
 ```
 
 `auth login` всегда принимает ключ заново (из файла, stdin или ответа в терминале). Если исходного файла ключа уже нет, бакет можно дописать в профиль вручную: строка `reports_bucket = "pubsite_prod_rev_…"` в разделе `[profiles.<профиль>]` файла `~/.config/play-console-mcp/profiles.toml`. Если в профиле бакета нет, агент может передать его аргументом `bucket`; если есть — разрешён только бакет профиля.
+
+## Firebase App Distribution
+
+Набор `firebase-distribution` работает с [Firebase App Distribution](https://firebase.google.com/docs/app-distribution): тестовые сборки для тестировщиков мимо Google Play. Это проект Firebase, а не кабинет Play Console, поэтому права выдаются отдельно:
+
+1. В проекте Google Cloud, к которому привязан проект Firebase, включите [Firebase App Distribution API](https://console.cloud.google.com/apis/library/firebaseappdistribution.googleapis.com). Если сервисный аккаунт создан в другом проекте, API нужен и там.
+2. Выдайте сервисному аккаунту роль **Firebase App Distribution Admin** (`roles/firebaseappdistro.admin`) в проекте Firebase: Google Cloud console → IAM & Admin → IAM → Grant access, адрес сервисного аккаунта (`client_email` из ключа). Приглашать его в Play Console для этого не нужно.
+3. Для загрузки `.aab` приложение Firebase должно быть связано с приложением в Google Play (консоль Firebase → Project settings → Integrations → Google Play); APK загружаются без связи.
+
+Токены. API Firebase принимает только область `https://www.googleapis.com/auth/cloud-platform`, а сервер намеренно не просит её для API Google Play: токены Google Play остаются узкими. Для Firebase сервер выпускает отдельный токен с `cloud-platform`, только когда агент вызывает инструмент Firebase; запуск сервера в сеть не ходит.
+
+- Ключ сервисного аккаунта и `auth login --impersonate` — ничего настраивать не нужно: токен с `cloud-platform` выпускается из того же ключа или той же gcloud. Права всё равно ограничены ролями сервисного аккаунта.
+- Свой OAuth-клиент (`auth login --oauth-client`) — область фиксируется при входе. Чтобы работали инструменты Firebase, войдите с `--oauth-scope https://www.googleapis.com/auth/cloud-platform`; без неё инструменты Firebase возвращают ошибку с этой подсказкой, а остальные работают как обычно. `cloud-platform` даёт токенам этого входа доступ ко всем API Google Cloud, которые разрешены вашему аккаунту, поэтому добавляйте её, только если нужен Firebase.
+- HTTP-режим с `google_token = "client"` ([HTTP-режим](http.md)) — сервер использует токен клиента для всех API, в том числе Firebase: для инструментов Firebase клиент должен прислать токен с `cloud-platform`, иначе Google ответит `403`.
 
 ## Сохранение ключа
 
@@ -123,7 +208,7 @@ play-console-mcp auth login --key-file ~/Downloads/service-account.json
 
 - Только в системном хранилище: Keychain в macOS, Secret Service в Linux (GNOME Keyring, KDE Wallet, KeePassXC). Сервис записи — `dev.filipov.play-console-mcp`, учётная запись — имя профиля.
 - Ключ не читается из переменных окружения (`GOOGLE_APPLICATION_CREDENTIALS` и других), `.env`, файлов `gcloud` и аргументов командной строки и не пишется в конфигурацию MCP-клиента. Файлового хранилища нет.
-- В `~/.config/play-console-mcp/profiles.toml` — только несекретные настройки: адрес сервисного аккаунта и проект (для `auth status`), пакеты и бакет отчётов по умолчанию, клиент и уровень доступа.
+- В `~/.config/play-console-mcp/profiles.toml` — только несекретные настройки: способ входа, адрес сервисного аккаунта и проект (для `auth status`), путь к gcloud (для профиля gcloud), пакеты и бакет отчётов по умолчанию, клиент и уровень доступа.
 - Ни одна команда не печатает ключ и access token. Если ключ нужен другой программе (fastlane `supply`, `gcloud`, Terraform), используйте [`key exec`](cli.md#key-exec): он отдаёт ключ дочерней команде временным файлом и удаляет его после завершения.
 
 Подробнее — в [Безопасности](security.md#ключ-сервисного-аккаунта-и-access-token).

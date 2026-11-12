@@ -10,12 +10,17 @@
 //! команде. Обработчики сигналов ставятся до записи файла. От SIGKILL защиты нет: файл
 //! останется во временном каталоге пользователя, доступный только ему.
 //!
+//! На Windows вместо режимов — ACL только для текущего пользователя, вместо пересылки
+//! сигналов — объект задания для дерева процессов команды (модуль `windows`).
+//!
 //! Ключ в переменные окружения не кладётся — только путь к файлу; унаследованные переменные
 //! с содержимым ключа (`SUPPLY_JSON_KEY_DATA` и подобные) убираются. Аргументы команды мы не
 //! раскрываем: `$GOOGLE_APPLICATION_CREDENTIALS` раскрывает оболочка дочерней команды
 //! (`-- sh -c '…'`).
 
 mod mask;
+#[cfg(windows)]
+mod windows;
 
 use std::ffi::OsString;
 use std::fs;
@@ -69,6 +74,12 @@ The file and its directory are deleted when the command exits, also when it fail
 interrupted: Ctrl-C reaches the command through the terminal, SIGTERM and SIGHUP are forwarded \
 to it. The exit code of the command is returned.
 
+On Windows the directory and the file are accessible only to the current user (the directory \
+does not inherit permissions), the command and the processes it starts run in a job object: \
+when the command exits or the console window is closed, the remaining processes are stopped \
+and the file is deleted. A command without an extension is also looked up as .cmd and .bat \
+(gcloud.cmd).
+
 The command runs directly, without a shell; its stdin is inherited. The key (the whole JSON, \
 the private key as a whole, line by line and in base64), the client_email, the private_key_id \
 and Google access tokens (ya29.) are replaced with *** in its stdout and stderr. To use the \
@@ -110,12 +121,13 @@ pub async fn run(command: KeyCommand) -> anyhow::Result<ExitCode> {
             let names = path_env_names(&args.env)?;
             let repo = ProfileRepo::open_default()?;
             let profile = load_profile_with(&repo, &KeyringStore, &args.profile.profile)?;
+            let key = profile.service_account_key(&args.profile.profile)?;
             // Обработчики ставятся до создания файла: сигнал между записью ключа и запуском
             // команды не должен убить процесс, оставив файл на диске.
             let mut signals = ProcessSignals::new()?;
             let code = exec_with_key(
                 &std::env::temp_dir(),
-                &profile.key,
+                key,
                 &names,
                 &args.command,
                 tokio::io::stdout(),
@@ -164,10 +176,14 @@ pub fn path_env_names(requested: &[String]) -> anyhow::Result<Vec<String>> {
 
 /// Сигнал, который пересылается дочерней команде.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
 pub enum Forward {
+    #[cfg(unix)]
     Terminate,
+    #[cfg(unix)]
     Hangup,
+    /// Windows: закрывается консоль, сеанс или система — завершить дерево процессов команды.
+    #[cfg(windows)]
+    Close,
 }
 
 /// Источник сигналов для пересылки; в тестах подменяется каналом, чтобы не трогать
@@ -213,44 +229,56 @@ impl SignalSource for ProcessSignals {
     }
 }
 
-/// Сигналы процесса: вне Unix пересылать нечего, Ctrl-C только переживаем.
-#[cfg(not(unix))]
-pub struct ProcessSignals;
+#[cfg(windows)]
+use self::windows::ChildTree;
+#[cfg(windows)]
+pub use self::windows::ProcessSignals;
 
-#[cfg(not(unix))]
-impl ProcessSignals {
-    pub fn new() -> anyhow::Result<Self> {
-        Ok(Self)
-    }
-}
-
-#[cfg(not(unix))]
-impl SignalSource for ProcessSignals {
-    async fn recv(&mut self) -> Option<Forward> {
-        while tokio::signal::ctrl_c().await.is_ok() {}
-        None
-    }
-}
-
-/// Пересылает сигнал дочернему процессу. Процесс ещё не «пожат» (`wait` не завершён),
-/// поэтому его PID не может достаться другому процессу.
+/// Дочерняя команда для пересылки сигналов (на Unix — по PID).
 #[cfg(unix)]
-fn forward(pid: Option<u32>, signal: Forward) {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-    let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) else {
-        return;
-    };
-    let signal = match signal {
-        Forward::Terminate => Signal::SIGTERM,
-        Forward::Hangup => Signal::SIGHUP,
-    };
-    // Процесс мог уже завершиться: ошибка `ESRCH` не важна.
-    let _ = kill(Pid::from_raw(pid), signal);
+struct ChildTree {
+    pid: Option<u32>,
 }
 
-#[cfg(not(unix))]
-fn forward(_pid: Option<u32>, _signal: Forward) {}
+#[cfg(unix)]
+impl ChildTree {
+    fn adopt(child: &tokio::process::Child) -> Self {
+        Self { pid: child.id() }
+    }
+
+    /// Пересылает сигнал дочернему процессу. Процесс ещё не «пожат» (`wait` не завершён),
+    /// поэтому его PID не может достаться другому процессу.
+    fn forward(&mut self, signal: Forward) {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+        let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) else {
+            return;
+        };
+        let signal = match signal {
+            Forward::Terminate => Signal::SIGTERM,
+            Forward::Hangup => Signal::SIGHUP,
+        };
+        // Процесс мог уже завершиться: ошибка `ESRCH` не важна.
+        let _ = kill(Pid::from_raw(pid), signal);
+    }
+
+    /// Команда завершилась: потомки, которые она оставила, на Unix продолжают работать.
+    fn release(&mut self) {
+        self.pid = None;
+    }
+}
+
+/// Предупреждение в stderr. Сбой записи не важен (на Windows консоль могла уже закрыться),
+/// а `eprintln!` в этом случае паникует.
+fn warn(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "play-console-mcp: warning: {message}");
+}
+
+/// Попыток удалить каталог ключа. На Windows файл, открытый другим процессом (антивирус,
+/// индексатор), удалить нельзя, пока его не закроют: несколько повторов с паузой.
+const REMOVE_ATTEMPTS: u32 = if cfg!(windows) { 10 } else { 1 };
+const REMOVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Временный файл ключа в собственном каталоге. Каталог удаляется и при `drop` (паника,
 /// ранний выход), но обычный путь — [`KeyFile::remove`] с проверкой результата.
@@ -273,6 +301,10 @@ impl KeyFile {
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
                 .context("cannot restrict the temporary directory to the current user")?;
         }
+        // Права каталога — до создания файла: файл наследует их при создании.
+        #[cfg(windows)]
+        windows::restrict_to_current_user(dir.path())
+            .context("cannot restrict the temporary directory to the current user")?;
         let path = dir.path().join(KEY_FILE_NAME);
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -305,13 +337,26 @@ impl KeyFile {
 
     /// Удаляет файл и каталог.
     pub fn remove(self) -> anyhow::Result<()> {
-        let dir = self.dir.path().to_path_buf();
-        self.dir.close().with_context(|| {
-            format!(
-                "could not delete the temporary key directory {}; delete it yourself",
-                dir.display()
-            )
-        })
+        let dir = self.dir.keep();
+        let mut attempt = 1;
+        loop {
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(_) if attempt < REMOVE_ATTEMPTS => {
+                    attempt += 1;
+                    std::thread::sleep(REMOVE_RETRY_DELAY);
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "could not delete the temporary key directory {}; delete it yourself",
+                            dir.display()
+                        )
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -385,20 +430,26 @@ where
     E: AsyncWrite + Unpin,
     S: SignalSource,
 {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .envs(env.set.iter().map(|(name, value)| (name, value)))
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for name in &env.remove {
-        command.env_remove(name);
-    }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot run `{}`", program.to_string_lossy()))?;
-    let pid = child.id();
+    let command = |program: &OsString| {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .envs(env.set.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in &env.remove {
+            command.env_remove(name);
+        }
+        command
+    };
+    #[cfg(windows)]
+    let spawned = windows::spawn_with_fallbacks(program, |program| command(program).spawn());
+    #[cfg(not(windows))]
+    let spawned = command(program).spawn();
+    let mut child =
+        spawned.with_context(|| format!("cannot run `{}`", program.to_string_lossy()))?;
+    let mut tree = ChildTree::adopt(&child);
     let child_out = child.stdout.take().context("child stdout is not piped")?;
     let child_err = child.stderr.take().context("child stderr is not piped")?;
 
@@ -406,9 +457,14 @@ where
         let mut signals_open = true;
         loop {
             tokio::select! {
-                status = child.wait() => return status,
+                status = child.wait() => {
+                    // На Windows закрытие задания завершает оставленных командой потомков:
+                    // они держали бы файл ключа и вывод команды открытыми.
+                    tree.release();
+                    return status;
+                }
                 signal = signals.recv(), if signals_open => match signal {
-                    Some(signal) => forward(pid, signal),
+                    Some(signal) => tree.forward(signal),
                     None => signals_open = false,
                 },
             }
@@ -423,7 +479,7 @@ where
         if let Err(err) = result {
             // Закрытый канал (`| head`) — обычная ситуация конвейера.
             if err.kind() != std::io::ErrorKind::BrokenPipe {
-                eprintln!("play-console-mcp: warning: copying the command {stream} failed: {err}");
+                warn(&format!("copying the command {stream} failed: {err}"));
             }
         }
     }

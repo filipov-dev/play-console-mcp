@@ -47,7 +47,7 @@ pub const REPORTING_API_URL: &str =
 
 /// API, которые нужны только отдельным наборам инструментов: ссылки печатаются, но не
 /// открываются.
-const OPTIONAL_APIS: [(&str, &str); 3] = [
+const OPTIONAL_APIS: [(&str, &str); 4] = [
     (
         "Google Play Games Services Publishing API (games toolsets)",
         "https://console.cloud.google.com/apis/library/gamesconfiguration.googleapis.com",
@@ -59,6 +59,11 @@ const OPTIONAL_APIS: [(&str, &str); 3] = [
     (
         "Google Play Custom App Publishing API (private apps for Managed Google Play)",
         "https://console.cloud.google.com/apis/library/playcustomapp.googleapis.com",
+    ),
+    (
+        "Firebase App Distribution API (firebase-distribution toolset; in the Firebase \
+         project, where the service account also needs the Firebase App Distribution Admin role)",
+        "https://console.cloud.google.com/apis/library/firebaseappdistribution.googleapis.com",
     ),
 ];
 

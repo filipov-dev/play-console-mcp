@@ -15,7 +15,7 @@ play-console-mcp connect codex
 
 1. Если у профиля уже есть ключ в хранилище и он проходит проверку (access token и `GET /v1beta1/apps:search` к Play Developer Reporting API), использует его без вопросов.
 2. Иначе спрашивает, есть ли уже файл ключа. Если нет — проводит по шагам: проект Google Cloud, два API, сервисный аккаунт, JSON-ключ, приглашение в Play Console; каждую страницу открывает в браузере сама, а скачанный ключ находит в папке загрузок ([Пошаговая настройка](cli.md#пошаговая-настройка)). По SSH, без графической сессии и с `--no-browser` ссылки только печатаются. Без терминала и с `--silent` ключ можно передать только через `--key-file`.
-3. Проверяет ключ и сохраняет его в системное хранилище, а настройки — в профиль `~/.config/play-console-mcp/profiles.toml`. Если проверка не прошла, ничего не сохраняется.
+3. Проверяет ключ и сохраняет его в системное хранилище, а настройки — в профиль `~/.config/play-console-mcp/profiles.toml` (в Windows — `%APPDATA%\play-console-mcp\profiles.toml`, см. [Windows](#windows)). Если проверка не прошла, ничего не сохраняется. С `--impersonate <адрес сервисного аккаунта>` ключ не нужен: вместо него проверяется и сохраняется вход через gcloud impersonation ([Вход без ключа](service-account.md#вход-без-ключа-gcloud-impersonation)). Профиль, в который вы вошли своим Google-аккаунтом (`auth login --oauth-client`, [Свой OAuth-клиент](service-account.md#вход-под-своим-google-аккаунтом-свой-oauth-клиент)), `connect` использует как есть, если вход работает.
 4. Показывает, что изменится в конфигурации клиента, и после подтверждения регистрирует сервер: в Claude Code — через `claude mcp add`, в Codex — таблицей `[mcp_servers.<имя>]` в `$CODEX_HOME/config.toml` (по умолчанию `~/.codex/config.toml`; комментарии и форматирование файла сохраняются).
 5. Если ключ читался из файла, один раз предлагает удалить этот файл (по умолчанию — нет).
 
@@ -137,6 +137,28 @@ claude mcp add --scope user play-console -- "$(command -v play-console-mcp)" ser
 command = "/opt/homebrew/bin/play-console-mcp"
 args = ["serve", "--profile", "default", "--dynamic-toolsets"]
 ```
+
+### Windows
+
+`connect`, `auth`, `key exec` и `serve` работают в Windows так же, команды можно запускать из PowerShell, `cmd` или Git Bash. Установка — [Установка: Windows](install.md#windows).
+
+- **Ключ** хранится в Windows Credential Manager: общие учётные данные `<профиль>.dev.filipov.play-console-mcp` и `<профиль>/part-2.dev.filipov.play-console-mcp` (Панель управления → Диспетчер учётных данных → Учётные данные Windows): ключ не помещается в одну запись ([Безопасность](security.md#ключ-сервисного-аккаунта-и-access-token)). Удаляйте его командой `auth logout`, а не вручную. Настройки профилей — в `%APPDATA%\play-console-mcp\profiles.toml`. Credential Manager доступен только в сеансе, вошедшем с паролем: в SSH-сеансе со входом по ключу, в службе или задаче планировщика без сохранённого пароля Windows не даёт хранилища (ошибка «A specified logon session does not exist»). Запускайте `connect`, `auth` и MCP-клиент в обычном сеансе пользователя.
+- **Claude Code**: `connect claude-code` вызывает `claude mcp add`, поэтому команда `claude` должна быть в `PATH` (подходят и `claude.exe` из установщика Claude Code, и `claude.cmd` из npm). Пути с пробелами (`--allow-path "C:\Users\<имя>\My Projects"`) передаются как есть, повторный `connect` с ними тоже ничего не меняет.
+- **Codex**: `connect codex` пишет в `%USERPROFILE%\.codex\config.toml` (или в `config.toml` каталога из `CODEX_HOME`).
+- В конфигурацию клиента записывается полный путь к `play-console-mcp.exe`, из которого запущен `connect`, например `C:\Users\<имя>\AppData\Local\Programs\play-console-mcp\play-console-mcp.exe`. Обновляйте бинарник заменой файла по тому же пути, тогда `connect` повторять не нужно.
+
+Ручная регистрация в Codex в Windows (в TOML обратные косые черты внутри одинарных кавычек не экранируются):
+
+```toml
+# %USERPROFILE%\.codex\config.toml
+[mcp_servers.play-console]
+command = 'C:\Users\<имя>\AppData\Local\Programs\play-console-mcp\play-console-mcp.exe'
+args = ["serve", "--profile", "default", "--dynamic-toolsets"]
+```
+
+## Подключение по HTTP
+
+Если у клиента нет локального бинарника или один сервер должен обслуживать нескольких агентов, запустите `play-console-mcp serve --http` на сервере (или в Docker) и подключите клиент по адресу `http://<хост>:8768/mcp` с токеном доступа в заголовке `Authorization: Bearer <токен>`. Ключ сервисного аккаунта остаётся на сервере. `connect` и `key exec` к HTTP-режиму не относятся. Запуск, токены доступа и примеры для Claude Code, Codex и других клиентов — в [HTTP-режиме и Docker](http.md).
 
 ## Рабочий каталог и локальные файлы
 

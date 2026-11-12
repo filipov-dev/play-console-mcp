@@ -24,7 +24,8 @@ use reqwest::redirect;
 
 use crate::executor::{
     ApiError, CONNECT_TIMEOUT, HttpError, HttpMethod, USER_AGENT, check_save_to, content_type,
-    describe_reqwest_error, is_loopback, lossy_prefix, read_limited, save_to_file,
+    describe_client_error, describe_reqwest_error, is_loopback, lossy_prefix, read_limited,
+    save_to_file,
 };
 
 /// Сколько байт тела ошибки внешнего хоста читается в [`HttpError::body`].
@@ -91,7 +92,7 @@ impl ExternalClient {
             .connect_timeout(CONNECT_TIMEOUT.min(timeout))
             .redirect(redirect::Policy::none())
             .build()
-            .map_err(|e| ApiError::InvalidConfig(describe_reqwest_error(&e)))?;
+            .map_err(|e| ApiError::InvalidConfig(describe_client_error(&e)))?;
         Ok(Self {
             http,
             allow_loopback_http: false,

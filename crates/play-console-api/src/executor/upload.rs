@@ -1,6 +1,6 @@
 //! Загрузка медиа (`supportsMediaUpload`): файл с диска на путь `/upload/...` операции.
 //!
-//! Два протокола Google ([`MediaUploadDef`]):
+//! Протоколы Google ([`MediaUploadDef`]):
 //!
 //! - простая загрузка (`uploadType=media`): весь файл одним `POST` на
 //!   [`MediaUploadDef::simple_path`] — для небольших файлов (изображения листинга);
@@ -13,7 +13,13 @@
 //!   с ресурсом (`Bundle`, `Apk`, ...). После обрыва (сеть, таймаут, `5xx`, `429`) клиент
 //!   ждёт и спрашивает состояние сессии (`PUT` без тела с `Content-Range: bytes */N`) и
 //!   продолжает с последнего принятого байта. `404`/`410` — сессия истекла, файл нужно
-//!   загрузить заново.
+//!   загрузить заново;
+//! - raw (`X-Goog-Upload-Protocol: raw`, [`UploadProtocol::Raw`]): весь файл одним `POST`
+//!   потоком с диска на путь простой загрузки, без `uploadType`; имя файла — в
+//!   `X-Goog-Upload-File-Name`. Так загружает сборки Firebase App Distribution (в
+//!   discovery у неё только простая загрузка, а сборки бывают в сотни мегабайт): файл не
+//!   читается в память целиком, сессии и её адреса нет. Ответ — длительная операция
+//!   (`Operation`), её опрашивает вызывающий.
 //!
 //! Безопасность:
 //! - адрес сессии — временные учётные данные загрузки ([`UploadSession`]): он не попадает
@@ -42,8 +48,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::{
     ACCEPT_JSON, ApiClient, ApiError, ApiResponse, CONNECT_TIMEOUT, HttpError, USER_AGENT,
-    authorization, backoff, describe_reqwest_error, io_error, next_page_token, parse_retry_after,
-    render_path, should_retry,
+    authorization, backoff, describe_client_error, describe_reqwest_error, io_error,
+    next_page_token, parse_retry_after, render_path, should_retry,
 };
 use crate::spec::{MediaUploadDef, OperationDef};
 
@@ -76,6 +82,8 @@ pub enum UploadProtocol {
     Simple,
     /// Только resumable (`uploadType=resumable`).
     Resumable,
+    /// `X-Goog-Upload-Protocol: raw`: весь файл одним запросом потоком с диска (см. модуль).
+    Raw,
 }
 
 /// Настройки загрузки.
@@ -203,8 +211,8 @@ pub struct UploadOutcome {
     pub bytes: u64,
     /// SHA-256 файла (hex, нижний регистр).
     pub sha256: String,
-    /// Каким протоколом загружено: [`UploadProtocol::Simple`] или
-    /// [`UploadProtocol::Resumable`].
+    /// Каким протоколом загружено: [`UploadProtocol::Simple`],
+    /// [`UploadProtocol::Resumable`] или [`UploadProtocol::Raw`].
     pub protocol: UploadProtocol,
     /// Сколько запросов с частями файла отправлено (у простой загрузки — 1).
     pub chunks: u32,
@@ -320,7 +328,7 @@ impl ApiClient {
         request: UploadRequest,
         options: &UploadOptions,
     ) -> Result<UploadOutcome, ApiError> {
-        if self.config.tokens.is_none() {
+        if self.config.tokens_for(&request.service).is_none() {
             return Err(ApiError::MissingCredentials);
         }
         if !content_type_accepted(&request.content_type, &request.accept) {
@@ -365,6 +373,14 @@ impl ApiClient {
         }
 
         let resumable = match options.protocol {
+            UploadProtocol::Raw => {
+                if request.metadata.is_some() {
+                    return Err(ApiError::InvalidRequest(
+                        "upload metadata needs a resumable upload".into(),
+                    ));
+                }
+                return self.upload_raw(&request, options, total).await;
+            }
             UploadProtocol::Simple => {
                 if request.metadata.is_some() {
                     return Err(ApiError::InvalidRequest(
@@ -409,20 +425,23 @@ impl ApiClient {
             .connect_timeout(CONNECT_TIMEOUT.min(options.timeout))
             .redirect(redirect::Policy::none())
             .build()
-            .map_err(|e| ApiError::InvalidConfig(describe_reqwest_error(&e)))
+            .map_err(|e| ApiError::InvalidConfig(describe_client_error(&e)))
     }
 
-    /// Запрос с `Authorization` и повторами по правилам клиента: `401` — один повтор
-    /// с новым токеном, `429`/квота — для любого запроса, `5xx` — если `idempotent`.
+    /// Запрос с `Authorization` (токен сервиса `service`) и повторами по правилам клиента:
+    /// `401` — один повтор с новым токеном, `429`/квота — для любого запроса, `5xx` — если
+    /// `idempotent`. `build` собирает запрос заново для каждой попытки (тело-поток файла
+    /// нельзя отправить дважды).
     async fn send_authorized<F>(
         &self,
+        service: &str,
         idempotent: bool,
         mut build: F,
     ) -> Result<reqwest::Response, ApiError>
     where
-        F: FnMut() -> reqwest::RequestBuilder,
+        F: FnMut() -> Result<reqwest::RequestBuilder, ApiError>,
     {
-        let Some(tokens) = &self.config.tokens else {
+        let Some(tokens) = self.config.tokens_for(service) else {
             return Err(ApiError::MissingCredentials);
         };
         let retry = self.config.retry;
@@ -430,7 +449,7 @@ impl ApiClient {
         let mut token_renewed = false;
         loop {
             let token = tokens.token().await?;
-            let response = build()
+            let response = build()?
                 .header(header::AUTHORIZATION, authorization(&token)?)
                 .send()
                 .await
@@ -519,11 +538,12 @@ impl ApiClient {
         );
         let content_type = request.content_type.clone();
         let response = self
-            .send_authorized(false, || {
-                http.post(url.clone())
+            .send_authorized(&request.service, false, || {
+                Ok(http
+                    .post(url.clone())
                     .header(header::ACCEPT, ACCEPT_JSON)
                     .header(header::CONTENT_TYPE, content_type.as_str())
-                    .body(bytes.clone())
+                    .body(bytes.clone()))
             })
             .await?;
         let response = self.upload_response(response).await?;
@@ -532,6 +552,69 @@ impl ApiClient {
             bytes: total,
             sha256,
             protocol: UploadProtocol::Simple,
+            chunks: 1,
+            resumed: 0,
+        })
+    }
+
+    /// Загрузка протоколом raw: файл потоком с диска одним `POST`. SHA-256 считается до
+    /// отправки отдельным чтением; размер файла сверяется до и после.
+    async fn upload_raw(
+        &self,
+        request: &UploadRequest,
+        options: &UploadOptions,
+        total: u64,
+    ) -> Result<UploadOutcome, ApiError> {
+        let query: Vec<(String, String)> = request
+            .query
+            .iter()
+            .filter(|(key, _)| key != "uploadType")
+            .cloned()
+            .collect();
+        let url = self.build_url(&request.service, &request.simple_path, &query)?;
+        let (sha256, hashed) = sha256_file(&request.file).await?;
+        if hashed != total {
+            return Err(changed(&request.file));
+        }
+        let file_name = raw_file_name(&request.file);
+        let http = self.upload_http(options)?;
+        tracing::debug!(
+            service = %request.service,
+            path = %request.simple_path,
+            bytes = total,
+            "загрузка файла протоколом raw"
+        );
+        let content_type = request.content_type.clone();
+        let path = request.file.clone();
+        let response = self
+            .send_authorized(&request.service, false, || {
+                // Тело-поток отправляется один раз: для повтора (401, 429) файл
+                // открывается заново.
+                let file = std::fs::File::open(&path)
+                    .map_err(|e| io_error("could not open", &path, &e))?;
+                let body = reqwest::Body::from(tokio::fs::File::from_std(file));
+                Ok(http
+                    .post(url.clone())
+                    .header(header::ACCEPT, ACCEPT_JSON)
+                    .header(header::CONTENT_TYPE, content_type.as_str())
+                    .header(header::CONTENT_LENGTH, total)
+                    .header("x-goog-upload-protocol", "raw")
+                    .header("x-goog-upload-file-name", file_name.as_str())
+                    .body(body))
+            })
+            .await?;
+        let response = self.upload_response(response).await?;
+        let now = tokio::fs::metadata(&request.file)
+            .await
+            .map_err(|e| io_error("could not read", &request.file, &e))?;
+        if now.len() != total {
+            return Err(changed(&request.file));
+        }
+        Ok(UploadOutcome {
+            response,
+            bytes: total,
+            sha256,
+            protocol: UploadProtocol::Raw,
             chunks: 1,
             resumed: 0,
         })
@@ -555,7 +638,7 @@ impl ApiClient {
         let content_type = request.content_type.clone();
         // Открытие сессии ничего не создаёт: его можно повторять и после 5xx.
         let response = self
-            .send_authorized(true, || {
+            .send_authorized(&request.service, true, || {
                 let mut builder = http
                     .post(url.clone())
                     .header(header::ACCEPT, ACCEPT_JSON)
@@ -565,7 +648,7 @@ impl ApiClient {
                     builder =
                         builder.header(header::CONTENT_TYPE, "application/json; charset=UTF-8");
                 }
-                builder.body(body.clone())
+                Ok(builder.body(body.clone()))
             })
             .await?;
         let location = response
@@ -621,7 +704,8 @@ impl ApiClient {
 
         let response = loop {
             let step = if pending_status {
-                self.session_status(&http, &session, total).await
+                self.session_status(&http, &request.service, &session, total)
+                    .await
             } else {
                 let end = (offset + options.chunk_size).min(total);
                 let chunk = read_chunk(&mut file, &request.file, offset, end).await?;
@@ -634,7 +718,7 @@ impl ApiClient {
                 }
                 chunks += 1;
                 tracing::debug!(offset, end, total, "часть resumable-загрузки");
-                self.put_chunk(&http, &session, chunk, offset, end, total)
+                self.put_chunk(&http, &request.service, &session, chunk, offset, end, total)
                     .await
             };
             match step {
@@ -720,9 +804,11 @@ impl ApiClient {
     }
 
     /// Часть файла `[start, end)` в сессию.
+    #[allow(clippy::too_many_arguments)]
     async fn put_chunk(
         &self,
         http: &reqwest::Client,
+        service: &str,
         session: &UploadSession,
         chunk: Vec<u8>,
         start: u64,
@@ -730,28 +816,37 @@ impl ApiClient {
         total: u64,
     ) -> Result<Step, StepError> {
         let range = format!("bytes {start}-{}/{total}", end - 1);
-        self.session_step(http, session, chunk, range).await
+        self.session_step(http, service, session, chunk, range)
+            .await
     }
 
     /// Состояние сессии: `PUT` без тела с `Content-Range: bytes */N`.
     async fn session_status(
         &self,
         http: &reqwest::Client,
+        service: &str,
         session: &UploadSession,
         total: u64,
     ) -> Result<Step, StepError> {
-        self.session_step(http, session, Vec::new(), format!("bytes */{total}"))
-            .await
+        self.session_step(
+            http,
+            service,
+            session,
+            Vec::new(),
+            format!("bytes */{total}"),
+        )
+        .await
     }
 
     async fn session_step(
         &self,
         http: &reqwest::Client,
+        service: &str,
         session: &UploadSession,
         body: Vec<u8>,
         content_range: String,
     ) -> Result<Step, StepError> {
-        let Some(tokens) = &self.config.tokens else {
+        let Some(tokens) = self.config.tokens_for(service) else {
             return Err(StepError::Fatal(ApiError::MissingCredentials));
         };
         let mut token_renewed = false;
@@ -827,6 +922,33 @@ impl ApiClient {
             return Err(StepError::Fatal(ApiError::Http(Box::new(error))));
         }
     }
+}
+
+/// Файл изменился во время загрузки.
+fn changed(path: &Path) -> ApiError {
+    ApiError::Io(format!(
+        "`{}` changed while it was being uploaded",
+        path.display()
+    ))
+}
+
+/// Символы, которые кодируются в имени файла заголовка `X-Goog-Upload-File-Name` (как
+/// `encodeURIComponent` в Firebase CLI): заголовок остаётся ASCII при любом имени.
+const FILE_NAME_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Имя файла для `X-Goog-Upload-File-Name`: последний компонент пути, percent-кодированный.
+/// Каталоги в заголовок не попадают.
+fn raw_file_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "upload".to_owned());
+    percent_encoding::utf8_percent_encode(&name, FILE_NAME_COMPONENT).to_string()
 }
 
 fn invalid_session() -> ApiError {
@@ -911,6 +1033,20 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(format!("{session:?}"), "UploadSession(***)");
+    }
+
+    #[test]
+    fn raw_file_names() {
+        assert_eq!(
+            raw_file_name(Path::new("/tmp/out/app-release.apk")),
+            "app-release.apk"
+        );
+        assert_eq!(raw_file_name(Path::new("/tmp/My App.aab")), "My%20App.aab");
+        assert_eq!(
+            raw_file_name(Path::new("/tmp/сборка.apk")),
+            "%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0.apk"
+        );
+        assert_eq!(raw_file_name(Path::new("/")), "upload");
     }
 
     #[test]

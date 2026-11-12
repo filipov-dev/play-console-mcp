@@ -222,9 +222,12 @@ impl FilePolicy {
     pub fn check_write_dir(&self, path: &str) -> Result<PathBuf, FilePolicyError> {
         self.ensure_enabled()?;
         let absolute = self.absolute(path)?;
+        // Строка проверяется и сама по себе: в verbatim-пути Windows (`\\?\C:\…`) `/` не
+        // разделитель для `components`, а файловая система его так понимает.
         if absolute
             .components()
             .any(|c| matches!(c, Component::ParentDir))
+            || path.split(['/', '\\']).any(|segment| segment == "..")
         {
             return Err(FilePolicyError(format!(
                 "`{path}` must not contain `..` segments"
@@ -268,7 +271,20 @@ impl FilePolicy {
             return Ok(path.to_path_buf());
         }
         match &self.base_dir {
-            Some(base) => Ok(base.join(path)),
+            // На Windows базовый каталог канонический, то есть verbatim-путь
+            // (`\\?\C:\…`), а в нём разделитель только `\`: `base.join("a/../b")` дал бы
+            // один компонент, и проверка `..` его бы не увидела. Поэтому относительный
+            // путь разбирается по обычным правилам, а компоненты добавляются по одному;
+            // `.` пропускается — в verbatim-пути он не сворачивается.
+            Some(base) => {
+                let mut joined = base.clone();
+                for component in path.components() {
+                    if component != Component::CurDir {
+                        joined.push(component);
+                    }
+                }
+                Ok(joined)
+            }
             None => Err(FilePolicyError(format!(
                 "`{}` is not an absolute path",
                 path.display()
@@ -503,6 +519,12 @@ mod tests {
         assert!(!f.outside.join("x").exists());
         let err = f.policy.check_write_dir("sub/../../outside/y").unwrap_err();
         assert!(err.0.contains("`..`"), "{err}");
+        let err = f
+            .policy
+            .check_write_dir(r"sub\..\..\outside\z")
+            .unwrap_err();
+        assert!(err.0.contains("`..`"), "{err}");
+        assert!(!f.outside.join("z").exists());
         assert!(f.policy.check_write_dir("sub/file.txt").is_err());
     }
 

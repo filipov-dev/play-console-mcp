@@ -13,7 +13,9 @@
 //!   (`AIza…`), пароли в URL;
 //! - подписанные ссылки (параметры `X-Goog-Signature`, `X-Goog-Credential`, `Signature`,
 //!   `GoogleAccessId` и аналоги; так подписаны ссылки `storage.googleapis.com` на отчёты
-//!   и файлы) — ссылка скрывается целиком;
+//!   и файлы) — ссылка скрывается целиком; поля, которые по описанию API всегда содержат
+//!   подписанную ссылку ([`SIGNED_URL_KEYS`]: сборка и скриншот отзыва в Firebase App
+//!   Distribution), скрываются по имени, каким бы ни был вид ссылки;
 //! - адреса resumable-сессий загрузки (`upload_id` в пути `/upload/` или
 //!   `/resumable/upload/`) — сам адрес сессии даёт право загружать, он скрывается целиком.
 //!
@@ -33,7 +35,9 @@
 //!    на пароль, секрет, OAuth-токен, приватный ключ или заголовок авторизации
 //!    ([`CREDENTIAL_KEYS`]), на любой глубине. Имя приводится к snake_case
 //!    (`clientSecret` → `client_secret`) и сравнивается целиком или по суффиксу после `_`.
-//!    Признаки (`has_…`, `is_…`) и пустые строки не трогаются.
+//!    Признаки (`has_…`, `is_…`) и пустые строки не трогаются. Поля с подписанными
+//!    ссылками ([`SIGNED_URL_KEYS`]) — так же по имени целиком, считаются подписанными
+//!    ссылками.
 //! 2. **Ключ сервисного аккаунта**: в объекте с `client_email` и `private_key` (или
 //!    `private_key_id`, или `type: service_account`) скрываются `private_key` и
 //!    `private_key_id`.
@@ -112,6 +116,17 @@ pub const SIGNED_URL_PARAMS: &[&str] = &[
     "x-amz-credential",
     "x-amz-security-token",
 ];
+
+/// Поля (в snake_case), значение которых по описанию API — подписанная ссылка на файл:
+/// `Release.binaryDownloadUri` (сборка, ссылка живёт час) и `FeedbackReport.screenshotUri`
+/// Firebase App Distribution. Вид ссылки Google не обещает, поэтому поле скрывается по
+/// имени, а не по параметрам адреса.
+pub const SIGNED_URL_KEYS: &[&str] = &["binary_download_uri", "screenshot_uri"];
+
+/// Поле с подписанной ссылкой по имени ([`SIGNED_URL_KEYS`]).
+pub fn is_signed_url_key(key: &str) -> bool {
+    SIGNED_URL_KEYS.contains(&normalize_key(key).as_str())
+}
 
 /// Параметр адреса resumable-сессии загрузки Google.
 const UPLOAD_ID_PARAM: &str = "upload_id";
@@ -290,6 +305,9 @@ fn walk(value: &mut Value, redactions: &mut Redactions) {
                         } else if is_credential_key(key) {
                             *text = REDACTED.to_owned();
                             redactions.credential_fields.insert(key.clone());
+                        } else if is_signed_url_key(key) {
+                            *text = REDACTED.to_owned();
+                            redactions.signed_urls += 1;
                         } else {
                             redact_string(text, redactions);
                         }
@@ -599,7 +617,8 @@ fn redact_credential_pairs(text: &str, redactions: &mut Redactions) -> String {
         }
         let key_part =
             service_account && SERVICE_ACCOUNT_SECRET_KEYS.contains(&normalize_key(key).as_str());
-        if !key_part && !is_credential_key(key) {
+        let signed = !key_part && is_signed_url_key(key);
+        if !key_part && !signed && !is_credential_key(key) {
             continue;
         }
         result.push_str(text.get(copied..value_start).unwrap_or_default());
@@ -609,6 +628,8 @@ fn redact_credential_pairs(text: &str, redactions: &mut Redactions) -> String {
         copied = after_value;
         if key_part {
             hidden_key = true;
+        } else if signed {
+            redactions.signed_urls += 1;
         } else {
             redactions.credential_fields.insert(key.to_owned());
         }
@@ -1016,6 +1037,44 @@ mod tests {
         let (text, found) = redact_secret_values("query ?X-Goog-Signature=deadbeef00&a=1");
         assert_eq!(text, "query ?X-Goog-Signature=[redacted]&a=1");
         assert_eq!(found.secret_values, 1);
+    }
+
+    #[test]
+    fn firebase_signed_links_are_hidden_by_field() {
+        // Вид ссылки неизвестен заранее: поле скрывается по имени даже без подписи в адресе.
+        let mut body = json!({
+            "releases": [{
+                "name": "projects/123/apps/1:123:android:abc/releases/r1",
+                "binaryDownloadUri": "https://firebaseappdistribution.example/download/r1?token=opaque",
+                "testingUri": "https://appdistribution.firebase.google.com/testerapps/1:123:android:abc/releases/r1",
+                "firebaseConsoleUri": "https://console.firebase.google.com/project/p/appdistribution/app/android:x/releases/r1",
+                "releaseNotes": {"text": "Fixes"}
+            }],
+            "feedback": {"screenshotUri": "https://example.invalid/shot.png", "text": "Crash"}
+        });
+        let found = redact_json(&mut body);
+        assert_eq!(body["releases"][0]["binaryDownloadUri"], REDACTED);
+        assert_eq!(body["feedback"]["screenshotUri"], REDACTED);
+        assert!(
+            body["releases"][0]["testingUri"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://appdistribution.firebase.google.com/")
+        );
+        assert!(
+            body["releases"][0]["firebaseConsoleUri"]
+                .as_str()
+                .unwrap()
+                .contains("console")
+        );
+        assert_eq!(found.signed_urls, 2);
+        assert!(found.credential_fields.is_empty());
+        assert!(found.note().unwrap().contains("signed URL"));
+
+        let (text, found) =
+            redact_text(r#"{"binaryDownloadUri": "https://x.example/b?sig", "name": "r1"}"#);
+        assert_eq!(text, r#"{"binaryDownloadUri": "[redacted]", "name": "r1"}"#);
+        assert_eq!(found.signed_urls, 1);
     }
 
     #[test]

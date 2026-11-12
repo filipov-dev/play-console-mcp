@@ -9,6 +9,7 @@
 //! содержит, аргументы инструментов ключа не принимают, а сервер дополнительно вырезает
 //! токены клиента и секреты по виду из итогового текста.
 
+use play_console_api::TokenError;
 use play_console_api::executor::{ApiError, HttpError};
 
 /// Ошибка вызова инструмента: текст для агента (английский), без секретов.
@@ -76,6 +77,11 @@ pub fn describe_api_error(err: &ApiError) -> String {
         ApiError::MissingCredentials => "no Google service account key is configured for this \
              server; ask the user to store one as described in the server instructions"
             .to_owned(),
+        // Учётные данные не дают области этого API (вход через OAuth-клиент без
+        // `--oauth-scope`): совет про новый ключ здесь только запутает.
+        ApiError::Token(TokenError::Config(detail)) => format!(
+            "the server cannot get an access token for this Google API, so the request was not              sent: {detail}. Ask the user to do this; never ask for credentials in the              conversation"
+        ),
         ApiError::Token(detail) => format!(
             "could not get an access token for the stored service account key, so the request \
              was not sent: {detail}. If the key was deleted or disabled in Google Cloud, ask \
@@ -121,7 +127,9 @@ fn describe_http_error(err: &HttpError) -> String {
                 " The service account is not allowed to do this: ask the user to check that it \
                  is invited to the Play Console developer account (Users and permissions) with \
                  the needed permissions for this app, and that the Google Play Android \
-                 Developer API is enabled in its Google Cloud project."
+                 Developer API is enabled in its Google Cloud project. Firebase App \
+                 Distribution tools need the Firebase App Distribution Admin role in the \
+                 Firebase project instead."
             }
             404 => {
                 " Not found: check the package name and IDs, and that the service account has \
@@ -183,6 +191,12 @@ mod tests {
             describe_api_error(&ApiError::InvalidRequest("bad".into())),
             "invalid request: bad"
         );
+        let text = describe_api_error(&ApiError::Token(TokenError::Config(
+            "sign in again with --oauth-scope https://www.googleapis.com/auth/cloud-platform"
+                .into(),
+        )));
+        assert!(text.contains("--oauth-scope"), "{text}");
+        assert!(!text.contains("store a new key"), "{text}");
         let err: ToolError = ApiError::InvalidRequest("bad".into()).into();
         assert_eq!(err.message(), "invalid request: bad");
     }

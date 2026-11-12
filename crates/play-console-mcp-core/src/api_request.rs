@@ -90,7 +90,7 @@ pub fn api_request_tool(max_access: AccessLevel, local_files: bool) -> Tool {
                     path (`/androidpublisher/v3/...` is androidpublisher, `/v1beta1/...` is \
                     playdeveloperreporting, `/games/v1configuration/...` is gamesConfiguration, \
                     `/games/v1management/...` is gamesManagement, `/playcustomapp/v1/...` is \
-                    playcustomapp)."
+                    playcustomapp, `/v1/projects/...` is firebaseappdistribution)."
             },
             "path": {
                 "type": "string",
@@ -140,7 +140,8 @@ pub fn api_request_tool(max_access: AccessLevel, local_files: bool) -> Tool {
     add_jq_argument(&mut schema);
     let description = format!(
         "Call any Google Play API path (Android Publisher, Play Developer Reporting, Play Games \
-         Services configuration and management, Play Custom App Publishing) within this \
+         Services configuration and management, Play Custom App Publishing, Firebase App \
+         Distribution) within this \
          server's access level ({}: {}). Use it for operations without a dedicated tool \
          (`api_search` finds them, including excluded ones) and for toolsets that are not \
          enabled. Prefer the dedicated tool when one is registered: it validates arguments and \
@@ -274,7 +275,8 @@ pub fn prepare(
             ToolError::new(format!(
                 "cannot tell the service of `{path}`: start the path with the service prefix \
                  (`/androidpublisher/v3/`, `/v1beta1/`, `/games/v1configuration/`, \
-                 `/games/v1management/`, `/playcustomapp/v1/`) or pass `service` ({})",
+                 `/games/v1management/`, `/playcustomapp/v1/`, `/v1/` for Firebase App \
+                 Distribution) or pass `service` ({})",
                 service_names()
             ))
         })?,

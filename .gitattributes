@@ -1,0 +1,6 @@
+# Переводы строк при клонировании — LF везде, в том числе на Windows: снимки
+# discovery-документов сверяются в build.rs по SHA-256 содержимого, а с CRLF хеш
+# не совпадает и сборка падает.
+* text=auto eol=lf
+# Скрипты Windows PowerShell 5.1 — с CRLF, как в рабочей копии Windows.
+*.ps1 text eol=crlf

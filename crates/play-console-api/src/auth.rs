@@ -3,7 +3,12 @@
 //! Каждый профиль (один профиль — один сервисный аккаунт, приглашённый в кабинет
 //! разработчика Play Console) хранит свой ключ отдельной записью: сервис
 //! [`KEYRING_SERVICE`], имя учётной записи — имя профиля. Значение записи — JSON-текст
-//! ключа ([`ServiceAccountKey`]); несекретные настройки лежат в файле профилей CLI.
+//! ключа ([`ServiceAccountKey`]) или, для входа под своим Google-аккаунтом, JSON-текст
+//! [`UserCredential`] (`type = authorized_user`: OAuth-клиент и refresh token);
+//! несекретные настройки лежат в файле профилей CLI.
+//!
+//! На Windows ключ не помещается в одну запись Credential Manager паролем (UTF-16): там он
+//! хранится байтами и при необходимости частями (модуль [`parts`]).
 //!
 //! Запасного файлового хранилища нет: если системное хранилище недоступно (Linux без
 //! Secret Service), операции завершаются ошибкой [`AuthError::Unavailable`] с подсказкой.
@@ -12,6 +17,10 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::key::ServiceAccountKey;
+use crate::user_oauth::UserCredential;
+
+#[cfg(any(windows, test))]
+mod parts;
 
 /// Имя сервиса записей в Keychain / Credential Manager / Secret Service.
 pub const KEYRING_SERVICE: &str = "dev.filipov.play-console-mcp";
@@ -47,26 +56,106 @@ pub enum AuthError {
          <service-account.json>`"
     )]
     Corrupted { profile: String },
+    /// В хранилище у профиля учётные данные другого вида (вход через OAuth-клиент вместо
+    /// ключа сервисного аккаунта или наоборот).
+    #[error(
+        "profile `{profile}` stores {stored} in the system keychain, not {expected}; check the          profile with `play-console-mcp auth status --profile {profile}` or sign in again with          `play-console-mcp auth login --profile {profile}`"
+    )]
+    OtherKind {
+        profile: String,
+        stored: &'static str,
+        expected: &'static str,
+    },
     #[error("the system keychain is not available: {0}")]
     Unavailable(String),
     #[error("system keychain error: {0}")]
     Backend(String),
 }
 
+/// Учётные данные профиля в хранилище.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoredCredential {
+    ServiceAccount(ServiceAccountKey),
+    User(UserCredential),
+}
+
+impl StoredCredential {
+    /// Разбирает значение записи: `type = authorized_user` — вход через OAuth-клиент, иначе
+    /// ключ сервисного аккаунта.
+    fn parse(profile: &str, text: &str) -> Result<Self, AuthError> {
+        let corrupted = || AuthError::Corrupted {
+            profile: profile.to_owned(),
+        };
+        if UserCredential::is_user_credential(text) {
+            UserCredential::parse(text)
+                .map(Self::User)
+                .map_err(|_| corrupted())
+        } else {
+            ServiceAccountKey::parse(text)
+                .map(Self::ServiceAccount)
+                .map_err(|_| corrupted())
+        }
+    }
+}
+
+const SERVICE_ACCOUNT_KEY: &str = "a service account key";
+const USER_SIGN_IN: &str = "an OAuth sign-in of a Google account";
+
 /// Хранилище ключей по профилям.
 pub trait KeyStore: Send + Sync {
+    /// Ключ сервисного аккаунта профиля.
     fn get(&self, profile: &str) -> Result<ServiceAccountKey, AuthError>;
     fn set(&self, profile: &str, key: &ServiceAccountKey) -> Result<(), AuthError>;
     fn delete(&self, profile: &str) -> Result<(), AuthError>;
 
-    /// Есть ли ключ у профиля. Значение наружу не возвращается; запись, которая не
-    /// разбирается как ключ, тоже считается существующей.
+    /// Учётные данные профиля любого вида. По умолчанию хранилище знает только ключи.
+    fn get_credential(&self, profile: &str) -> Result<StoredCredential, AuthError> {
+        self.get(profile).map(StoredCredential::ServiceAccount)
+    }
+
+    /// Сохраняет вход через OAuth-клиент, заменяя прежнюю запись профиля.
+    fn set_user(&self, _profile: &str, _credential: &UserCredential) -> Result<(), AuthError> {
+        Err(AuthError::Backend(
+            "this key store cannot hold OAuth sign-ins".into(),
+        ))
+    }
+
+    /// Вход через OAuth-клиент профиля.
+    fn get_user(&self, profile: &str) -> Result<UserCredential, AuthError> {
+        match self.get_credential(profile)? {
+            StoredCredential::User(credential) => Ok(credential),
+            StoredCredential::ServiceAccount(_) => Err(AuthError::OtherKind {
+                profile: profile.to_owned(),
+                stored: SERVICE_ACCOUNT_KEY,
+                expected: USER_SIGN_IN,
+            }),
+        }
+    }
+
+    /// Есть ли запись у профиля. Значение наружу не возвращается; запись, которая не
+    /// разбирается, или запись другого вида тоже считается существующей.
     fn contains(&self, profile: &str) -> Result<bool, AuthError> {
-        match self.get(profile) {
-            Ok(_) | Err(AuthError::Corrupted { .. }) => Ok(true),
+        match self.get_credential(profile) {
+            Ok(_) | Err(AuthError::Corrupted { .. } | AuthError::OtherKind { .. }) => Ok(true),
             Err(AuthError::NotFound { .. }) => Ok(false),
             Err(err) => Err(err),
         }
+    }
+}
+
+/// Ключ сервисного аккаунта из записи любого вида.
+fn service_account_of(
+    profile: &str,
+    credential: StoredCredential,
+) -> Result<ServiceAccountKey, AuthError> {
+    match credential {
+        StoredCredential::ServiceAccount(key) => Ok(key),
+        StoredCredential::User(_) => Err(AuthError::OtherKind {
+            profile: profile.to_owned(),
+            stored: USER_SIGN_IN,
+            expected: SERVICE_ACCOUNT_KEY,
+        }),
     }
 }
 
@@ -108,16 +197,28 @@ fn map_error_for(profile: &str, err: keyring::Error, secret_service: bool) -> Au
     }
 }
 
+#[cfg(not(windows))]
 impl KeyStore for KeyringStore {
     fn get(&self, profile: &str) -> Result<ServiceAccountKey, AuthError> {
+        service_account_of(profile, self.get_credential(profile)?)
+    }
+
+    fn get_credential(&self, profile: &str) -> Result<StoredCredential, AuthError> {
         let password = zeroize::Zeroizing::new(
             Self::entry(profile)?
                 .get_password()
                 .map_err(|err| map_error(profile, err))?,
         );
-        ServiceAccountKey::parse(&password).map_err(|_| AuthError::Corrupted {
-            profile: profile.to_owned(),
-        })
+        StoredCredential::parse(profile, &password)
+    }
+
+    fn set_user(&self, profile: &str, credential: &UserCredential) -> Result<(), AuthError> {
+        let json = credential
+            .to_json()
+            .map_err(|err| AuthError::Backend(err.to_string()))?;
+        Self::entry(profile)?
+            .set_password(&json)
+            .map_err(|err| map_error(profile, err))
     }
 
     fn set(&self, profile: &str, key: &ServiceAccountKey) -> Result<(), AuthError> {
@@ -130,6 +231,35 @@ impl KeyStore for KeyringStore {
         Self::entry(profile)?
             .delete_credential()
             .map_err(|err| map_error(profile, err))
+    }
+}
+
+/// Windows: запись профиля (ключ или вход через OAuth-клиент) байтами UTF-8, частями, если
+/// не помещается в одну запись Credential Manager.
+#[cfg(windows)]
+impl KeyStore for KeyringStore {
+    fn get(&self, profile: &str) -> Result<ServiceAccountKey, AuthError> {
+        service_account_of(profile, self.get_credential(profile)?)
+    }
+
+    fn get_credential(&self, profile: &str) -> Result<StoredCredential, AuthError> {
+        let text = parts::read_text(&parts::Credentials, profile)?;
+        StoredCredential::parse(profile, &text)
+    }
+
+    fn set_user(&self, profile: &str, credential: &UserCredential) -> Result<(), AuthError> {
+        let json = credential
+            .to_json()
+            .map_err(|err| AuthError::Backend(err.to_string()))?;
+        parts::write_text(&parts::Credentials, profile, &json)
+    }
+
+    fn set(&self, profile: &str, key: &ServiceAccountKey) -> Result<(), AuthError> {
+        parts::write_text(&parts::Credentials, profile, key.expose_json())
+    }
+
+    fn delete(&self, profile: &str) -> Result<(), AuthError> {
+        parts::delete_key(&parts::Credentials, profile)
     }
 }
 
@@ -191,7 +321,7 @@ impl KeyringVault {
 /// Хранилище в памяти для тестов: системный keychain в автотестах не используется.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    keys: Mutex<HashMap<String, ServiceAccountKey>>,
+    keys: Mutex<HashMap<String, StoredCredential>>,
 }
 
 impl MemoryStore {
@@ -199,7 +329,7 @@ impl MemoryStore {
         Self::default()
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, HashMap<String, ServiceAccountKey>>, AuthError> {
+    fn lock(&self) -> Result<MutexGuard<'_, HashMap<String, StoredCredential>>, AuthError> {
         self.keys
             .lock()
             .map_err(|_| AuthError::Backend("the in-memory key store is poisoned".into()))
@@ -208,6 +338,10 @@ impl MemoryStore {
 
 impl KeyStore for MemoryStore {
     fn get(&self, profile: &str) -> Result<ServiceAccountKey, AuthError> {
+        service_account_of(profile, self.get_credential(profile)?)
+    }
+
+    fn get_credential(&self, profile: &str) -> Result<StoredCredential, AuthError> {
         self.lock()?
             .get(profile)
             .cloned()
@@ -217,7 +351,18 @@ impl KeyStore for MemoryStore {
     }
 
     fn set(&self, profile: &str, key: &ServiceAccountKey) -> Result<(), AuthError> {
-        self.lock()?.insert(profile.to_owned(), key.clone());
+        self.lock()?.insert(
+            profile.to_owned(),
+            StoredCredential::ServiceAccount(key.clone()),
+        );
+        Ok(())
+    }
+
+    fn set_user(&self, profile: &str, credential: &UserCredential) -> Result<(), AuthError> {
+        self.lock()?.insert(
+            profile.to_owned(),
+            StoredCredential::User(credential.clone()),
+        );
         Ok(())
     }
 
@@ -267,6 +412,51 @@ mod tests {
             Err(AuthError::NotFound { .. })
         ));
         assert_eq!(store.get("claude-code").unwrap(), k2);
+    }
+
+    #[test]
+    fn memory_store_keeps_user_sign_ins_apart_from_keys() {
+        use crate::user_oauth::{OAuthClient, testing::client_file};
+        let store = MemoryStore::new();
+        let client = OAuthClient::parse_client_file(&client_file()).unwrap();
+        let user = UserCredential::new(client, "test-refresh", vec!["scope-a".into()]).unwrap();
+        store.set_user("me", &user).unwrap();
+        assert!(store.contains("me").unwrap());
+        assert_eq!(store.get_user("me").unwrap(), user);
+        let err = store.get("me").unwrap_err();
+        assert!(matches!(err, AuthError::OtherKind { .. }), "{err:?}");
+        assert!(err.to_string().contains("OAuth sign-in"), "{err}");
+
+        store.set("me", &key("project-one")).unwrap();
+        assert!(matches!(
+            store.get_user("me"),
+            Err(AuthError::OtherKind { .. })
+        ));
+        assert!(matches!(
+            store.get_credential("me").unwrap(),
+            StoredCredential::ServiceAccount(_)
+        ));
+    }
+
+    #[test]
+    fn stored_values_are_told_apart_by_type() {
+        use crate::user_oauth::{OAuthClient, testing::client_file};
+        let client = OAuthClient::parse_client_file(&client_file()).unwrap();
+        let user = UserCredential::new(client, "test-refresh", vec!["scope-a".into()]).unwrap();
+        let json = user.to_json().unwrap();
+        assert_eq!(
+            StoredCredential::parse("p", &json).unwrap(),
+            StoredCredential::User(user)
+        );
+        let key_text = key_json().to_string();
+        assert!(matches!(
+            StoredCredential::parse("p", &key_text).unwrap(),
+            StoredCredential::ServiceAccount(_)
+        ));
+        assert!(matches!(
+            StoredCredential::parse("p", "{\"type\":\"authorized_user\"}"),
+            Err(AuthError::Corrupted { .. })
+        ));
     }
 
     #[test]

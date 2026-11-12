@@ -11,8 +11,13 @@
 //!
 //! Ключ не проходит через агента и не попадает ни в аргументы, ни в конфигурацию клиента:
 //! клиент получает только команду `play-console-mcp serve --profile <профиль> ...`.
+//!
+//! `--impersonate <email>` вместо ключа настраивает профиль gcloud impersonation (как
+//! `auth login --impersonate`); рабочий профиль gcloud повторный `connect` оставляет как есть.
+//! Профиль входа через OAuth-клиент создаётся только `auth login --oauth-client`; рабочий
+//! такой профиль `connect` тоже оставляет как есть.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::Args;
@@ -27,9 +32,13 @@ use crate::clients::{
     ClientKind, RegisterOptions, Registration, Scope, ServeFlags, ServerSpec, codex,
     default_server_name,
 };
+use crate::credentials::Credentials;
 use crate::guide::{GuideOptions, PLAY_CONSOLE_USERS_URL, SERVICE_ACCOUNTS_URL};
-use crate::login::{KeySource, offer_to_delete_key_file, read_key_file, store_new_key};
-use crate::profiles::{ProfileRepo, ProfileSettings, validate_profile_name};
+use crate::login::{
+    KeySource, forget_stored_key, offer_to_delete_key_file, read_key_file, setup_gcloud,
+    store_new_key,
+};
+use crate::profiles::{ProfileKind, ProfileRepo, ProfileSettings, validate_profile_name};
 use crate::ui::{SilentUi, TerminalUi, Ui};
 use crate::verify::{ApiVerifier, KeyVerifier};
 
@@ -43,6 +52,12 @@ getting an access token and calling GET /v1beta1/apps:search of the Play Develop
 API, and is stored only in the keychain. If the profile already has a working key (for \
 example, after `auth login`), it is reused: re-running connect only changes the settings and \
 the client registration. Pass --key-file to replace the stored key.
+
+Without a key file: --impersonate <SERVICE_ACCOUNT_EMAIL> sets up gcloud impersonation \
+instead (you are signed in to gcloud and have the Service Account Token Creator role on the \
+service account); no key is created or stored, the profile keeps only the service account \
+address and the gcloud path. A profile signed in with your own Google account (`auth login \
+--oauth-client`) is reused as well when its sign-in works.
 
 The client config gets only the command `play-console-mcp serve --profile <profile> ...` with \
 the access flags; never the key or tokens. The access settings are also saved in the profile.
@@ -86,6 +101,16 @@ pub struct ConnectArgs {
     /// profile.
     #[arg(long, value_name = "PATH")]
     pub key_file: Option<PathBuf>,
+    /// Use no key: get tokens of this service account through gcloud impersonation.
+    #[arg(
+        long,
+        value_name = "SERVICE_ACCOUNT_EMAIL",
+        conflicts_with = "key_file"
+    )]
+    pub impersonate: Option<String>,
+    /// Path to gcloud for --impersonate [default: gcloud found in PATH].
+    #[arg(long, value_name = "PATH", requires = "impersonate")]
+    pub gcloud: Option<PathBuf>,
     /// Allow tools that create or modify data in Play Console.
     #[arg(long)]
     pub allow_write: bool,
@@ -271,7 +296,7 @@ pub async fn connect<V: KeyVerifier>(
     }
 
     let new_key_file = if args.dry_run {
-        dry_run_key(env, args.key_file.as_deref(), profile).await?;
+        dry_run_key(env, args, profile, &settings).await?;
         env.ui.say(&format!(
             "Profile `{profile}` in {} would get access {}, toolsets: {}.",
             env.repo.path().display(),
@@ -284,8 +309,8 @@ pub async fn connect<V: KeyVerifier>(
         ));
         None
     } else {
-        let new_key_file =
-            profile_key(env, args.key_file.as_deref(), profile, &mut settings).await?;
+        let new_key_file = profile_key(env, args, profile, &mut settings).await?;
+        let gcloud = settings.kind == ProfileKind::Gcloud;
         settings.client = Some(client.name().to_owned());
         settings.allow_write = flags.allow_write;
         settings.allow_destructive = flags.allow_destructive;
@@ -296,6 +321,9 @@ pub async fn connect<V: KeyVerifier>(
             "Profile `{profile}` saved to {}.",
             env.repo.path().display()
         ));
+        if gcloud {
+            forget_stored_key(env.store, env.ui, profile);
+        }
         new_key_file
     };
 
@@ -346,7 +374,7 @@ fn stored_key(
     match store.get(profile) {
         Ok(key) => Ok(Some(key)),
         Err(AuthError::NotFound { .. }) => Ok(None),
-        Err(AuthError::Corrupted { .. }) => {
+        Err(AuthError::Corrupted { .. } | AuthError::OtherKind { .. }) => {
             ui.say(&format!(
                 "The value stored for profile `{profile}` is not a valid service account key; a \
                  new key is needed."
@@ -390,15 +418,100 @@ async fn stored_key_works<V: KeyVerifier>(
     }
 }
 
-/// Ключ профиля: рабочий сохранённый используется как есть, иначе принимается новый.
-/// Записывает адрес сервисного аккаунта и проект в `settings`. Возвращает путь к файлу
-/// нового ключа, если ключ был прочитан из файла в этом запуске.
+/// Профиль gcloud без новых флагов: проверяет его (если проверка не отключена).
+async fn gcloud_profile_works<V: KeyVerifier>(
+    env: &mut ConnectEnv<'_, V>,
+    profile: &str,
+    settings: &ProfileSettings,
+) -> anyhow::Result<()> {
+    let account = settings.gcloud_account(profile)?;
+    let masked = play_console_api::key::mask_email(&account.service_account);
+    env.ui.say(&format!(
+        "Profile `{profile}` uses gcloud impersonation of {masked} ({}).",
+        account.gcloud.display()
+    ));
+    let Some(verifier) = env.verifier else {
+        env.ui.say("Keeping it (not checked: --no-verify).");
+        return Ok(());
+    };
+    match verifier
+        .check_credentials(&Credentials::Gcloud(account))
+        .await
+    {
+        Ok(outcome) => {
+            env.ui
+                .say(&format!("Impersonation works: {outcome}. Keeping it."));
+            Ok(())
+        }
+        Err(err) => bail!(
+            "gcloud impersonation of profile `{profile}` does not work: {err:#}. Fix it, or \
+             re-run connect with --impersonate <SERVICE_ACCOUNT_EMAIL> or --key-file <PATH>"
+        ),
+    }
+}
+
+/// Профиль входа через OAuth-клиент без новых флагов: проверяет сохранённый вход.
+async fn oauth_profile_works<V: KeyVerifier>(
+    env: &mut ConnectEnv<'_, V>,
+    profile: &str,
+) -> anyhow::Result<()> {
+    let credential = env.store.get_user(profile).map_err(|err| {
+        anyhow::anyhow!(
+            "profile `{profile}` signs in with your Google account, but the sign-in is not \
+             available ({err}). Sign in with `play-console-mcp auth login --profile {profile} \
+             --oauth-client <client_secret.json>`, or re-run connect with --key-file <PATH> or \
+             --impersonate <SERVICE_ACCOUNT_EMAIL>"
+        )
+    })?;
+    env.ui.say(&format!(
+        "Profile `{profile}` signs in with your Google account (OAuth client {}).",
+        credential.client().masked_client_id()
+    ));
+    let Some(verifier) = env.verifier else {
+        env.ui.say("Keeping it (not checked: --no-verify).");
+        return Ok(());
+    };
+    match verifier
+        .check_credentials(&Credentials::OAuth(credential))
+        .await
+    {
+        Ok(outcome) => {
+            env.ui
+                .say(&format!("The Google sign-in works: {outcome}. Keeping it."));
+            Ok(())
+        }
+        Err(err) => bail!(
+            "the Google sign-in of profile `{profile}` does not work: {err:#}. Sign in again \
+             with `play-console-mcp auth login --profile {profile} --oauth-client \
+             <client_secret.json>`, then re-run connect"
+        ),
+    }
+}
+
+/// Учётные данные профиля: рабочий сохранённый ключ (или профиль gcloud) используется как
+/// есть, иначе принимается новый ключ или настраивается gcloud impersonation
+/// (`--impersonate`). Записывает адрес сервисного аккаунта и проект в `settings`.
+/// Возвращает путь к файлу нового ключа, если ключ был прочитан из файла в этом запуске.
 async fn profile_key<V: KeyVerifier>(
     env: &mut ConnectEnv<'_, V>,
-    key_file: Option<&Path>,
+    args: &ConnectArgs,
     profile: &str,
     settings: &mut ProfileSettings,
 ) -> anyhow::Result<Option<PathBuf>> {
+    let key_file = args.key_file.as_deref();
+    if let Some(email) = &args.impersonate {
+        let account = setup_gcloud(env.verifier, env.ui, email, args.gcloud.as_deref()).await?;
+        settings.remember_gcloud(&account);
+        return Ok(None);
+    }
+    if key_file.is_none() && settings.kind == ProfileKind::Gcloud {
+        gcloud_profile_works(env, profile, settings).await?;
+        return Ok(None);
+    }
+    if key_file.is_none() && settings.kind == ProfileKind::Oauth {
+        oauth_profile_works(env, profile).await?;
+        return Ok(None);
+    }
     let stored = stored_key(env.store, env.ui, profile)?;
     match (stored, key_file) {
         (Some(_), Some(_)) => env.ui.say(&format!(
@@ -421,8 +534,9 @@ async fn profile_key<V: KeyVerifier>(
                 bail!(
                     "profile `{profile}` has no working service account key; pass --key-file \
                      <service-account.json> (create a service account at {SERVICE_ACCOUNTS_URL} \
-                     and invite it at {PLAY_CONSOLE_USERS_URL}), or run connect in a terminal \
-                     without --silent for a step-by-step setup"
+                     and invite it at {PLAY_CONSOLE_USERS_URL}) or --impersonate \
+                     <SERVICE_ACCOUNT_EMAIL> for gcloud impersonation, or run connect in a \
+                     terminal without --silent for a step-by-step setup"
                 );
             }
             KeySource::Ask(GuideOptions {
@@ -439,10 +553,26 @@ async fn profile_key<V: KeyVerifier>(
 /// `--dry-run`: что стало бы с ключом профиля. Ничего не сохраняет и ничего не спрашивает.
 async fn dry_run_key<V: KeyVerifier>(
     env: &mut ConnectEnv<'_, V>,
-    key_file: Option<&Path>,
+    args: &ConnectArgs,
     profile: &str,
+    settings: &ProfileSettings,
 ) -> anyhow::Result<()> {
-    if let Some(path) = key_file {
+    if let Some(email) = &args.impersonate {
+        // Проверка только читает: токен от gcloud и запрос к API ничего не меняют.
+        setup_gcloud(env.verifier, env.ui, email, args.gcloud.as_deref()).await?;
+        env.ui.say(&format!(
+            "Profile `{profile}` would use gcloud impersonation; nothing would be stored in the \
+             system keychain."
+        ));
+        return Ok(());
+    }
+    if args.key_file.is_none() && settings.kind == ProfileKind::Gcloud {
+        return gcloud_profile_works(env, profile, settings).await;
+    }
+    if args.key_file.is_none() && settings.kind == ProfileKind::Oauth {
+        return oauth_profile_works(env, profile).await;
+    }
+    if let Some(path) = args.key_file.as_deref() {
         let key = read_key_file(path)?;
         env.ui.say(&format!(
             "The key from {} ({}, project {}) would be {}stored in the system keychain for \
@@ -476,6 +606,7 @@ async fn dry_run_key<V: KeyVerifier>(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use play_console_api::auth::MemoryStore;
     use serde_json::Value;
@@ -584,6 +715,8 @@ mod tests {
             name: None,
             scope: Scope::User,
             key_file: None,
+            impersonate: None,
+            gcloud: None,
             allow_write: false,
             allow_destructive: false,
             toolsets: Vec::new(),
@@ -607,8 +740,34 @@ mod tests {
     }
 
     /// Аргументы `serve` в TOML-записи Codex.
-    fn toml_args(args: &[&str]) -> String {
-        format!("args = {args:?}")
+    /// Серверы из конфига Codex. Конфиг разбирается как TOML, а не ищется подстрокой:
+    /// на Windows пути с обратной косой записываются литеральными строками.
+    fn codex_servers(config: &str) -> Vec<toml::Table> {
+        let table: toml::Table = toml::from_str(config).unwrap();
+        table
+            .get("mcp_servers")
+            .and_then(|servers| servers.as_table())
+            .map(|servers| {
+                servers
+                    .values()
+                    .filter_map(|server| server.as_table().cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Есть ли в конфиге Codex сервер с такими аргументами.
+    fn has_args(config: &str, expected: &[&str]) -> bool {
+        codex_servers(config).iter().any(|server| {
+            server
+                .get("args")
+                .and_then(|args| args.as_array())
+                .is_some_and(|args| {
+                    args.iter()
+                        .map(|arg| arg.as_str())
+                        .eq(expected.iter().map(|arg| Some(*arg)))
+                })
+        })
     }
 
     fn with_key_file(mut args: ConnectArgs, path: &Path) -> ConnectArgs {
@@ -674,17 +833,20 @@ mod tests {
         assert!(config.contains("[mcp_servers.play-console]"), "{config}");
         let builds = builds.to_str().unwrap();
         assert!(
-            config.contains(&toml_args(&[
-                "serve",
-                "--profile",
-                "default",
-                "--allow-write",
-                "--toolsets",
-                "apps,releases",
-                "--dynamic-toolsets",
-                "--allow-path",
-                builds
-            ])),
+            has_args(
+                &config,
+                &[
+                    "serve",
+                    "--profile",
+                    "default",
+                    "--allow-write",
+                    "--toolsets",
+                    "apps,releases",
+                    "--dynamic-toolsets",
+                    "--allow-path",
+                    builds
+                ]
+            ),
             "{config}"
         );
         assert_eq!(fx.ui.questions.len(), 10, "{:?}", fx.ui.questions);
@@ -728,14 +890,17 @@ mod tests {
         // Несвязанные настройки профиля сохраняются.
         assert_eq!(settings.packages, ["com.example.app"]);
         let config = fx.codex_config().unwrap();
-        assert!(config.contains(&toml_args(&[
-            "serve",
-            "--profile",
-            "default",
-            "--allow-write",
-            "--allow-destructive",
-            "--dynamic-toolsets"
-        ])));
+        assert!(has_args(
+            &config,
+            &[
+                "serve",
+                "--profile",
+                "default",
+                "--allow-write",
+                "--allow-destructive",
+                "--dynamic-toolsets"
+            ]
+        ));
 
         // Ещё раз без терминала и без --yes: без вопросов, конфиг не меняется.
         fx.ui = ScriptedUi::default();
@@ -808,14 +973,65 @@ mod tests {
         let config = fx.codex_config().unwrap();
         assert!(config.contains("[mcp_servers.gplay-work]"), "{config}");
         assert!(
-            config.contains(&toml_args(&[
-                "serve",
-                "--profile",
-                "work",
-                "--dynamic-toolsets"
-            ])),
+            has_args(
+                &config,
+                &["serve", "--profile", "work", "--dynamic-toolsets"]
+            ),
             "{config}"
         );
+    }
+
+    #[tokio::test]
+    async fn impersonate_sets_up_a_gcloud_profile_without_a_key() {
+        let mut fx = Fixture::new().with_stored_key("work", "old-project");
+        let gcloud = fx.dir.path().join("gcloud");
+        fs::write(&gcloud, "").unwrap();
+        let mut args = args(ClientKind::Codex);
+        args.profile.profile = "work".into();
+        args.impersonate = Some(crate::testing::service_account(PROJECT));
+        args.gcloud = Some(gcloud.clone());
+        args.yes = true;
+
+        // --dry-run проверяет, но ничего не меняет.
+        args.dry_run = true;
+        fx.connect(&args).await.unwrap();
+        assert!(fx.store.contains("work").unwrap());
+        assert!(fx.codex_config().is_none());
+        assert!(fx.ui.text().contains("would use gcloud impersonation"));
+
+        args.dry_run = false;
+        fx.connect(&args).await.unwrap();
+        assert!(fx.ui.questions.is_empty(), "{:?}", fx.ui.questions);
+        let saved = fx.settings("work");
+        assert_eq!(saved.kind, ProfileKind::Gcloud);
+        assert_eq!(saved.gcloud.as_deref(), Some(gcloud.as_path()));
+        // Прежний ключ из хранилища убран: профилю gcloud он не нужен.
+        assert!(!fx.store.contains("work").unwrap());
+        let config = fx.codex_config().unwrap();
+        assert!(
+            has_args(
+                &config,
+                &["serve", "--profile", "work", "--dynamic-toolsets"]
+            ),
+            "{config}"
+        );
+
+        // Повторный запуск без флагов проверяет профиль gcloud и ничего не спрашивает.
+        args.impersonate = None;
+        args.gcloud = None;
+        fx.ui = ScriptedUi::default();
+        fx.connect(&args).await.unwrap();
+        let out = fx.ui.text();
+        assert!(out.contains("uses gcloud impersonation"), "{out}");
+        assert!(out.contains("Impersonation works"), "{out}");
+        assert!(out.contains("already runs"), "{out}");
+        assert_eq!(fx.settings("work").kind, ProfileKind::Gcloud);
+
+        // Неработающий профиль gcloud — ошибка с подсказкой, а не мастер ключа.
+        fx.verifier.valid_project = "other-project".into();
+        let err = fx.connect(&args).await.unwrap_err().to_string();
+        assert!(err.contains("does not work"), "{err}");
+        assert!(err.contains("--impersonate"), "{err}");
     }
 
     #[tokio::test]
@@ -828,7 +1044,7 @@ mod tests {
         assert!(!fx.settings(DEFAULT_PROFILE).dynamic_toolsets);
         let config = fx.codex_config().unwrap();
         assert!(
-            config.contains(&toml_args(&["serve", "--profile", "default"])),
+            has_args(&config, &["serve", "--profile", "default"]),
             "{config}"
         );
 
@@ -905,7 +1121,7 @@ mod tests {
             expected.extend_from_slice(flags);
             expected.push("--dynamic-toolsets");
             let config = fx.codex_config().unwrap();
-            assert!(config.contains(&toml_args(&expected)), "{config}");
+            assert!(has_args(&config, &expected), "{config}");
         }
     }
 
@@ -1057,7 +1273,9 @@ mod tests {
         fx.connect(&args).await.unwrap();
         let config = fx.codex_config().unwrap();
         assert!(
-            config.contains(TEST_EXE.replace('\\', "\\\\").as_str()),
+            codex_servers(&config)
+                .iter()
+                .any(|server| server.get("command").and_then(|c| c.as_str()) == Some(TEST_EXE)),
             "{config}"
         );
         assert!(!config.contains("npx"), "{config}");

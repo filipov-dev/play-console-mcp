@@ -39,6 +39,14 @@ slug = "playcustomapp"
 version = "v1"
 file = "playcustomapp.v1.json"
 
+# Firebase App Distribution: раздача тестовых сборок мимо Google Play. Другой scope
+# (`cloud-platform`) и привязка к проекту Firebase, а не к кабинету разработчика: токены
+# этого сервиса выпускает отдельный источник (см. executor::ClientConfig::service_tokens).
+[[apis]]
+slug = "firebaseappdistribution"
+version = "v1"
+file = "firebaseappdistribution.v1.json"
+
 # ---------------------------------------------------------------------------
 # Наборы инструментов (--toolsets) в порядке вывода. Каждый ресурс discovery с методами
 # входит ровно в один набор; вложенные ресурсы перечисляются отдельно. Набор без ресурсов
@@ -183,6 +191,19 @@ resources = [
     "androidpublisher.appstorecatalog.recentupdateevents",
 ]
 
+[[toolsets]]
+slug = "firebase-distribution"
+description = "Firebase App Distribution (test builds outside Google Play, in a Firebase project): releases, release notes and distribution to testers and groups, testers, tester groups, upload operations, tester feedback, the Play link status for app bundles."
+resources = [
+    "firebaseappdistribution.projects.testers",
+    "firebaseappdistribution.projects.groups",
+    "firebaseappdistribution.projects.apps",
+    "firebaseappdistribution.projects.apps.releases",
+    "firebaseappdistribution.projects.apps.releases.operations",
+    "firebaseappdistribution.projects.apps.releases.feedbackReports",
+    "firebaseappdistribution.media",
+]
+
 # ---------------------------------------------------------------------------
 # Имена инструментов: «глагол_ресурс».
 #
@@ -283,6 +304,14 @@ get = "get_{singular}_metric_set"
 "gamesConfiguration.achievementConfigurations" = ["achievement_config", "achievement_configs"]
 "gamesConfiguration.leaderboardConfigurations" = ["leaderboard_config", "leaderboard_configs"]
 "gamesManagement.scores" = ["leaderboard_score", "leaderboard_scores"]
+"firebaseappdistribution.media" = "firebase_release_binary"
+"firebaseappdistribution.projects" = ""
+"firebaseappdistribution.projects.apps" = ["firebase_app", "firebase_apps"]
+"firebaseappdistribution.projects.apps.releases" = ["firebase_release", "firebase_releases"]
+"firebaseappdistribution.projects.apps.releases.feedbackReports" = ["firebase_feedback_report", "firebase_feedback_reports"]
+"firebaseappdistribution.projects.apps.releases.operations" = ["firebase_release_operation", "firebase_release_operations"]
+"firebaseappdistribution.projects.groups" = ["firebase_group", "firebase_groups"]
+"firebaseappdistribution.projects.testers" = ["firebase_tester", "firebase_testers"]
 
 [naming.overrides]
 "androidpublisher.applications.dataSafety" = "update_data_safety"
@@ -303,6 +332,13 @@ get = "get_{singular}_metric_set"
 "androidpublisher.monetization.convertRegionPrices" = "convert_region_prices"
 "androidpublisher.purchases.productsv2.getproductpurchasev2" = "get_product_purchase_v2"
 "gamesManagement.applications.listHidden" = "list_hidden_players"
+"firebaseappdistribution.projects.apps.getAabInfo" = "get_firebase_app_aab_info"
+"firebaseappdistribution.projects.apps.releases.distribute" = "distribute_firebase_release"
+"firebaseappdistribution.projects.apps.releases.operations.wait" = "wait_firebase_release_operation"
+"firebaseappdistribution.projects.groups.batchJoin" = "add_firebase_group_testers"
+"firebaseappdistribution.projects.groups.batchLeave" = "remove_firebase_group_testers"
+"firebaseappdistribution.projects.testers.batchAdd" = "add_firebase_testers"
+"firebaseappdistribution.projects.testers.batchRemove" = "remove_firebase_testers"
 
 # ---------------------------------------------------------------------------
 # Уровни доступа. По умолчанию: GET — чтение, DELETE — удаление, остальное — запись.
@@ -311,9 +347,10 @@ get = "get_{singular}_metric_set"
 #   заказами, возвратами и внешними транзакциями, активация, деактивация и миграция
 #   цен, удаление товаров пакетом, пользователи и права, восстановление приложений,
 #   ключ подписи, декларация безопасности данных, отправка приложения стороннего магазина
-#   на проверку, сброс данных всех игроков;
+#   на проверку, сброс данных всех игроков; в Firebase App Distribution — рассылка релиза
+#   (письма живым тестировщикам), удаление тестировщиков из проекта и удаление релизов;
 # - запись: удаление внутри открытого edit (вступает в силу только при commit);
-# - чтение: POST-методы, которые ничего не меняют.
+# - чтение: POST-методы, которые ничего не меняют (запросы метрик, ожидание операции).
 # reason попадает в описание инструмента.
 # ---------------------------------------------------------------------------
 
@@ -462,6 +499,21 @@ methods = [
 ]
 
 [[access]]
+level = "destructive"
+reason = "emails the testers: new testers get an invitation, existing testers get a new release email."
+methods = ["firebaseappdistribution.projects.apps.releases.distribute"]
+
+[[access]]
+level = "destructive"
+reason = "deletes the testers from the Firebase project: they lose access to all releases."
+methods = ["firebaseappdistribution.projects.testers.batchRemove"]
+
+[[access]]
+level = "destructive"
+reason = "deletes the releases with their binaries; testers can no longer install them."
+methods = ["firebaseappdistribution.projects.apps.releases.batchDelete"]
+
+[[access]]
 level = "write"
 reason = "changes inside an open edit take effect only when the edit is committed."
 methods = [
@@ -495,6 +547,7 @@ methods = [
     "playdeveloperreporting.vitals.slowrenderingrate.query",
     "playdeveloperreporting.vitals.slowstartrate.query",
     "playdeveloperreporting.vitals.stuckbackgroundwakelockrate.query",
+    "firebaseappdistribution.projects.apps.releases.operations.wait",
 ]
 
 # ---------------------------------------------------------------------------
@@ -531,3 +584,15 @@ methods = [
     "gamesManagement.scores.resetAll",
 ]
 note = "Resets data of the currently authenticated player (a tester account), which a service account is not; reset draft items for all players instead."
+
+[[exclude]]
+methods = ["firebaseappdistribution.media.upload"]
+note = "Use firebase_release_upload: it uploads the APK or AAB, waits until Firebase processes it, sets the release notes and distributes the release."
+
+[[exclude]]
+methods = [
+    "firebaseappdistribution.projects.apps.releases.operations.list",
+    "firebaseappdistribution.projects.apps.releases.operations.cancel",
+    "firebaseappdistribution.projects.apps.releases.operations.delete",
+]
+note = "Generic long-running operation methods that upload operations do not need: check an upload with get_firebase_release_operation or wait_firebase_release_operation."

@@ -1,14 +1,14 @@
 # play-console-mcp
 
-MCP-сервер и CLI для API [Google Play Console](https://developers.google.com/android-publisher). Даёт Claude Code, Codex и другим MCP-клиентам работать с кабинетом разработчика Google Play: приложения, треки и релизы, загрузка сборок, страница в магазине и изображения, отзывы, Android vitals, товары, подписки и покупки, пользователи и права, отчёты, Play Games Services.
+MCP-сервер и CLI для API [Google Play Console](https://developers.google.com/android-publisher). Даёт Claude Code, Codex и другим MCP-клиентам работать с кабинетом разработчика Google Play: приложения, треки и релизы, загрузка сборок, страница в магазине и изображения, отзывы, Android vitals, товары, подписки и покупки, пользователи и права, отчёты, Play Games Services, тестовые сборки в Firebase App Distribution.
 
-- **Все операции API — MCP-инструменты.** Они генерируются при сборке из discovery-документов Google: Google Play Developer API (`androidpublisher` v3), Play Developer Reporting API, Play Games Services Configuration и Management, Play Custom App Publishing. `api_search` находит нужную операцию (по-английски или по-русски), `api_request` вызывает любую в пределах уровня доступа.
-- **Составные инструменты** делают за один вызов то, что в API требует нескольких шагов: загрузка AAB и APK с файлами деобфускации, внутренний доступ к сборке, сводка и управление релизами, сводка vitals, экспорт и применение страницы в магазине в формате fastlane, синхронизация изображений, отчёты из облачного хранилища Play Console, скачивание APK.
-- **Ключ — только в системном хранилище.** JSON-ключ сервисного аккаунта Google Cloud лежит в Keychain (macOS) или Secret Service (Linux) и не читается из переменных окружения, `GOOGLE_APPLICATION_CREDENTIALS` и файлов gcloud. Access token выпускается в памяти процесса. Один профиль — один сервисный аккаунт.
+- **Все операции API — MCP-инструменты.** Они генерируются при сборке из discovery-документов Google: Google Play Developer API (`androidpublisher` v3), Play Developer Reporting API, Play Games Services Configuration и Management, Play Custom App Publishing, Firebase App Distribution. `api_search` находит нужную операцию (по-английски или по-русски), `api_request` вызывает любую в пределах уровня доступа.
+- **Составные инструменты** делают за один вызов то, что в API требует нескольких шагов: загрузка AAB и APK с файлами деобфускации, внутренний доступ к сборке, сводка и управление релизами, сводка vitals, экспорт и применение страницы в магазине в формате fastlane, синхронизация изображений, отчёты из облачного хранилища Play Console, скачивание APK, сборка в Firebase App Distribution с рассылкой тестировщикам.
+- **Ключ — только в системном хранилище.** JSON-ключ сервисного аккаунта Google Cloud лежит в Keychain (macOS), Secret Service (Linux) или Credential Manager (Windows) и не читается из переменных окружения, `GOOGLE_APPLICATION_CREDENTIALS` и файлов gcloud (единственное исключение — файл секрета Docker в HTTP-режиме). Если организация запрещает ключи, можно обойтись без ключа: токены сервисного аккаунта выдаёт gcloud, в которую вы вошли своим аккаунтом (`auth login --impersonate`), или сервер работает от имени вашего Google-аккаунта через ваш собственный OAuth-клиент (`auth login --oauth-client`). Access token выпускается в памяти процесса. Один профиль — один сервисный аккаунт.
 - **По умолчанию только чтение.** Запись и действия с последствиями для пользователей и денег включаются явно; инструменты выше разрешённого уровня агенту не видны.
 - **Секреты не попадают к агенту.** Ключи, токены, подписанные ссылки и адреса сессий загрузки вырезаются из ответов и ошибок.
 
-Сервер работает через stdio: MCP-клиент сам запускает `play-console-mcp serve`.
+Обычно сервер работает через stdio: MCP-клиент сам запускает `play-console-mcp serve`. Для клиентов без локального бинарника и одного сервера на несколько агентов есть HTTP-режим (`serve --http`, в том числе в Docker): ключ остаётся на сервере, клиенты приходят с токенами доступа — [docs/http.md](docs/http.md).
 
 ## Установка
 
@@ -27,7 +27,7 @@ brew tap filipov-dev/tap https://git.sourcecraft.dev/filipov-dev/homebrew-tap.gi
 brew install filipov-dev/tap/play-console-mcp
 ```
 
-Готовые архивы — на [странице релизов](https://sourcecraft.dev/filipov-dev/play-console-mcp/releases): macOS (универсальный, подписан и нотаризован), Linux x86_64 и aarch64 (статические, без зависимостей). Параметры скрипта, проверка контрольных сумм, сборка из исходников, обновление и удаление — в [docs/install.md](docs/install.md).
+Готовые архивы — на [странице релизов](https://sourcecraft.dev/filipov-dev/play-console-mcp/releases): macOS (универсальный, подписан и нотаризован), Linux x86_64 и aarch64 (статические, без зависимостей), Windows x86_64 (архив `.zip`, без подписи кода: SmartScreen может предупредить при первом запуске). Параметры скрипта, проверка контрольных сумм, сборка из исходников, обновление и удаление — в [docs/install.md](docs/install.md).
 
 ## Быстрый старт
 
@@ -72,6 +72,7 @@ play-console-mcp connect claude-code --allow-write
 - [Установка и обновление](docs/install.md)
 - [Сервисный аккаунт и права в Play Console](docs/service-account.md)
 - [Подключение к MCP-клиентам](docs/clients.md)
+- [HTTP-режим и Docker](docs/http.md)
 - [Справочник CLI](docs/cli.md)
 - [MCP-инструменты](docs/tools.md)
 - [Безопасность](docs/security.md)

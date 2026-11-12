@@ -9,13 +9,13 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use play_console_api::executor::{
-    ANDROIDPUBLISHER, ApiClient, ApiError, ApiRequest, ClientConfig, HttpError,
-    PLAYDEVELOPERREPORTING, RequestBody, ResponseBody, RetryPolicy, ServiceHosts,
+    ANDROIDPUBLISHER, ApiClient, ApiError, ApiRequest, ClientConfig, FIREBASE_APP_DISTRIBUTION,
+    HttpError, PLAYDEVELOPERREPORTING, RequestBody, ResponseBody, RetryPolicy, ServiceHosts,
 };
 use play_console_api::external::{ExternalClient, ExternalRequest};
 use play_console_api::oauth::{
     CachedTokens, JWT_BEARER_GRANT, ManualClock, SCOPES, ServiceAccountFetcher, StaticToken,
-    TokenError, TokenSource,
+    TokenError, TokenSource, UnavailableTokens,
 };
 use play_console_api::{HttpMethod, ServiceAccountKey};
 use rsa::pkcs1v15::{Signature, VerifyingKey};
@@ -69,6 +69,7 @@ fn config(server: &MockServer, tokens: Arc<dyn TokenSource>) -> ClientConfig {
     ClientConfig {
         services: ServiceHosts::all_at(&server.uri()).unwrap(),
         tokens: Some(tokens),
+        service_tokens: Default::default(),
         timeout: Duration::from_secs(5),
         max_response_bytes: 64 * 1024,
         retry: retry(),
@@ -935,4 +936,99 @@ async fn external_requests_carry_no_authorization() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn services_with_own_tokens_use_their_source() {
+    let server = MockServer::start().await;
+    for (route, token) in [
+        (
+            "/androidpublisher/v3/applications/com.example.app/reviews",
+            "ya29.play-token",
+        ),
+        ("/v1/projects/1/groups", "ya29.firebase-token"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let mut config = config(&server, Arc::new(StaticToken::new("ya29.play-token")));
+    config.service_tokens.insert(
+        FIREBASE_APP_DISTRIBUTION.to_owned(),
+        Arc::new(StaticToken::new("ya29.firebase-token")),
+    );
+    assert!(config.tokens_for(ANDROIDPUBLISHER).is_some());
+    let client = ApiClient::new(config).unwrap();
+    client
+        .execute(get(
+            "/androidpublisher/v3/applications/com.example.app/reviews",
+        ))
+        .await
+        .unwrap();
+    client
+        .execute(ApiRequest::new(
+            FIREBASE_APP_DISTRIBUTION,
+            HttpMethod::Get,
+            "/v1/projects/1/groups",
+        ))
+        .await
+        .unwrap();
+    // Токены всех источников вырезаются из текстов.
+    assert_eq!(
+        client.scrub_token("a ya29.firebase-token b".into()),
+        "a *** b"
+    );
+
+    // Токен клиента (HTTP-режим) заменяет все источники, в том числе сервисов.
+    let foreign = client.with_tokens(Arc::new(StaticToken::new("ya29.client-token")));
+    assert!(foreign.config().service_tokens.is_empty());
+    Mock::given(method("GET"))
+        .and(path("/v1/projects/2/groups"))
+        .and(header("authorization", "Bearer ya29.client-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    foreign
+        .execute(ApiRequest::new(
+            FIREBASE_APP_DISTRIBUTION,
+            HttpMethod::Get,
+            "/v1/projects/2/groups",
+        ))
+        .await
+        .unwrap();
+
+    let mut cleared = client.config().clone();
+    cleared.clear_tokens();
+    assert!(cleared.tokens_for(FIREBASE_APP_DISTRIBUTION).is_none());
+}
+
+#[tokio::test]
+async fn unavailable_service_tokens_fail_without_requests() {
+    let server = MockServer::start().await;
+    let mut config = config(&server, Arc::new(StaticToken::new("ya29.play-token")));
+    config.service_tokens.insert(
+        FIREBASE_APP_DISTRIBUTION.to_owned(),
+        Arc::new(UnavailableTokens::new(TokenError::Config(
+            "sign in again with --oauth-scope".into(),
+        ))),
+    );
+    let client = ApiClient::new(config).unwrap();
+    let err = client
+        .execute(ApiRequest::new(
+            FIREBASE_APP_DISTRIBUTION,
+            HttpMethod::Get,
+            "/v1/projects/1/groups",
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ApiError::Token(TokenError::Config(_))),
+        "{err}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

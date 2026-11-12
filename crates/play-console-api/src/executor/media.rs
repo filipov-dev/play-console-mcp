@@ -79,7 +79,7 @@ impl ApiClient {
                 "a download request has no body and no save_to of its own".into(),
             ));
         }
-        let Some(tokens) = &self.config.tokens else {
+        let Some(tokens) = self.config.tokens_for(&request.service) else {
             return Err(ApiError::MissingCredentials);
         };
         let mut query = request.query.clone();

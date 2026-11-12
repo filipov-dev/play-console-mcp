@@ -10,8 +10,12 @@
 //! - [`ServiceAccountFetcher`] — JSON-ключ сервисного аккаунта: JWT RS256 меняется на
 //!   access token в `POST https://oauth2.googleapis.com/token`
 //!   (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`);
-//! - другие способы (gcloud impersonation, свой OAuth-клиент) добавляются своей
-//!   реализацией [`TokenFetcher`] поверх того же [`CachedTokens`].
+//! - [`crate::gcloud::GcloudFetcher`] — gcloud impersonation: токен от имени сервисного
+//!   аккаунта выдаёт `gcloud auth print-access-token`;
+//! - [`crate::user_oauth::UserFetcher`] — свой OAuth-клиент пользователя: refresh token
+//!   меняется на access token в том же `POST https://oauth2.googleapis.com/token`.
+//!
+//! Обмен формы на токен у сервера токенов Google — общий ([`post_token_form`]).
 //!
 //! [`StaticToken`] — заранее известный токен без обновления (тесты).
 //!
@@ -32,7 +36,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::executor::{
-    CONNECT_TIMEOUT, USER_AGENT, describe_reqwest_error, is_loopback, read_limited,
+    CONNECT_TIMEOUT, USER_AGENT, describe_client_error, describe_reqwest_error, is_loopback,
+    read_limited,
 };
 use crate::key::{KeyError, ServiceAccountKey, TOKEN_URL};
 
@@ -46,13 +51,26 @@ pub const SCOPE_GAMES: &str = "https://www.googleapis.com/auth/games";
 /// Чтение отчётов Play Console из облачного хранилища.
 pub const SCOPE_DEVSTORAGE_READ_ONLY: &str = "https://www.googleapis.com/auth/devstorage.read_only";
 
-/// Области, с которыми выпускается токен сервера: все API, с которыми он работает.
+/// Google Cloud целиком: Firebase App Distribution API других областей не принимает.
+pub const SCOPE_CLOUD_PLATFORM: &str = "https://www.googleapis.com/auth/cloud-platform";
+
+/// Области, с которыми выпускается общий токен сервера: API Google Play и облачное
+/// хранилище отчётов.
 pub const SCOPES: &[&str] = &[
     SCOPE_ANDROIDPUBLISHER,
     SCOPE_PLAYDEVELOPERREPORTING,
     SCOPE_GAMES,
     SCOPE_DEVSTORAGE_READ_ONLY,
 ];
+
+/// Сервисы, которым нужны области вне [`SCOPES`]: slug сервиса → области его токенов. Их
+/// токены выпускает отдельный источник
+/// ([`crate::executor::ClientConfig::service_tokens`]), поэтому токены API Google Play
+/// широкой области `cloud-platform` не получают.
+pub const SERVICE_SCOPES: &[(&str, &[&str])] = &[(
+    crate::executor::FIREBASE_APP_DISTRIBUTION,
+    &[SCOPE_CLOUD_PLATFORM],
+)];
 
 /// `grant_type` обмена JWT на токен (RFC 7523).
 pub const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -373,6 +391,33 @@ impl TokenSource for StaticToken {
     }
 }
 
+/// Источник, который заранее знает, что токена не будет: например, при входе через
+/// OAuth-клиент не выдана область, нужная сервису. Запрос к такому сервису завершается этой
+/// ошибкой без сети, а остальные сервисы работают как обычно.
+#[derive(Debug, Clone)]
+pub struct UnavailableTokens(TokenError);
+
+impl UnavailableTokens {
+    pub fn new(error: TokenError) -> Self {
+        Self(error)
+    }
+}
+
+impl TokenSource for UnavailableTokens {
+    fn token(&self) -> BoxFuture<'_, Result<AccessToken, TokenError>> {
+        let error = self.0.clone();
+        Box::pin(async move { Err(error) })
+    }
+
+    fn invalidate<'a>(&'a self, _rejected: &'a AccessToken) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn known_tokens(&self) -> Vec<AccessToken> {
+        Vec::new()
+    }
+}
+
 #[derive(Serialize)]
 struct Header<'a> {
     alg: &'static str,
@@ -433,6 +478,10 @@ struct TokenResponse {
     access_token: Option<String>,
     expires_in: Option<u64>,
     token_type: Option<String>,
+    /// Только у пользовательского OAuth (обмен кода авторизации).
+    refresh_token: Option<String>,
+    /// Выданные области через пробел (пользовательский OAuth).
+    scope: Option<String>,
 }
 
 impl Drop for TokenResponse {
@@ -440,7 +489,125 @@ impl Drop for TokenResponse {
         if let Some(token) = &mut self.access_token {
             zeroize::Zeroize::zeroize(token);
         }
+        if let Some(token) = &mut self.refresh_token {
+            zeroize::Zeroize::zeroize(token);
+        }
     }
+}
+
+/// Разобранный успешный ответ сервера токенов.
+pub(crate) struct TokenGrant {
+    pub token: AccessToken,
+    pub expires_in: Duration,
+    pub refresh_token: Option<Zeroizing<String>>,
+    pub scope: Option<String>,
+}
+
+/// HTTP-клиент для сервера токенов: таймауты, без редиректов.
+pub(crate) fn token_http_client() -> Result<reqwest::Client, TokenError> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(TOKEN_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| TokenError::Config(describe_client_error(&e)))
+}
+
+/// Адрес, которым тесты подменяют адрес Google: допустим только `http(s)://` на loopback.
+pub(crate) fn loopback_url(url: &str) -> Result<url::Url, TokenError> {
+    let parsed = url::Url::parse(url).map_err(|e| TokenError::Config(format!("token URL: {e}")))?;
+    if !(matches!(parsed.scheme(), "http" | "https") && is_loopback(&parsed)) {
+        return Err(TokenError::Config(
+            "only a loopback URL can replace a Google OAuth endpoint".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// `POST` формы на сервер токенов и разбор ответа. Значения `secrets` (утверждение JWT,
+/// refresh token, client secret, код авторизации) вырезаются из текстов ошибок точным
+/// совпадением, остальное — по виду.
+pub(crate) async fn post_token_form(
+    http: &reqwest::Client,
+    url: &url::Url,
+    form: &[(&str, &str)],
+    secrets: &[&str],
+) -> Result<TokenGrant, TokenError> {
+    let mut response = http
+        .post(url.clone())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| TokenError::Transport(describe_reqwest_error(&e.without_url())))?;
+    let status = response.status();
+    let (bytes, truncated) = read_limited(&mut response, TOKEN_RESPONSE_LIMIT)
+        .await
+        .map_err(|e| TokenError::Transport(e.to_string()))?;
+    let bytes = Zeroizing::new(bytes);
+    let scrub = |text: &str| {
+        let mut text = text.to_owned();
+        for secret in secrets.iter().filter(|s| !s.is_empty()) {
+            text = text.replace(secret, "***");
+        }
+        crate::scrub::scrub_secrets(&text)
+    };
+
+    if !status.is_success() {
+        let parsed = serde_json::from_slice::<TokenErrorResponse>(&bytes).ok();
+        let (error, description) = match parsed {
+            Some(parsed) => (
+                parsed.error.unwrap_or_default(),
+                parsed.error_description.unwrap_or_default(),
+            ),
+            None => (String::new(), String::from_utf8_lossy(&bytes).into_owned()),
+        };
+        // Код ошибки OAuth — короткий идентификатор; всё прочее — в описание.
+        let error = if error.len() <= 64
+            && error
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            error
+        } else {
+            String::new()
+        };
+        return Err(TokenError::Rejected {
+            status: status.as_u16(),
+            error,
+            description: truncate(&scrub(description.trim()), MAX_ERROR_DESCRIPTION),
+        });
+    }
+    if truncated {
+        return Err(TokenError::InvalidResponse(format!(
+            "the response is larger than {TOKEN_RESPONSE_LIMIT} bytes"
+        )));
+    }
+    let mut parsed: TokenResponse = serde_json::from_slice(&bytes)
+        .map_err(|_| TokenError::InvalidResponse("not a JSON token response".into()))?;
+    if let Some(kind) = &parsed.token_type
+        && !kind.eq_ignore_ascii_case("bearer")
+    {
+        return Err(TokenError::InvalidResponse(format!(
+            "token type `{}` is not Bearer",
+            truncate(&scrub(kind), 32)
+        )));
+    }
+    let token = Zeroizing::new(parsed.access_token.take().unwrap_or_default());
+    // Токен уходит в заголовок: только видимые ASCII-символы без пробелов.
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(TokenError::InvalidResponse(
+            "the response has no usable access_token".into(),
+        ));
+    }
+    let expires_in = Duration::from_secs(parsed.expires_in.unwrap_or(3600));
+    Ok(TokenGrant {
+        token: AccessToken(token),
+        expires_in,
+        refresh_token: parsed.refresh_token.take().map(Zeroizing::new),
+        scope: parsed.scope.take(),
+    })
 }
 
 /// Ответ сервера токенов с ошибкой.
@@ -474,13 +641,7 @@ impl ServiceAccountFetcher {
         if scopes.is_empty() {
             return Err(TokenError::Config("no OAuth scopes requested".into()));
         }
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(TOKEN_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| TokenError::Config(describe_reqwest_error(&e)))?;
+        let http = token_http_client()?;
         let token_url = url::Url::parse(TOKEN_URL)
             .map_err(|e| TokenError::Config(format!("token URL: {e}")))?;
         Ok(Self {
@@ -495,14 +656,7 @@ impl ServiceAccountFetcher {
     /// Другой адрес обмена (тесты с `wiremock`): допустим только `http://` на loopback.
     /// Claim `aud` остаётся [`TOKEN_URL`].
     pub fn with_token_url(mut self, url: &str) -> Result<Self, TokenError> {
-        let parsed =
-            url::Url::parse(url).map_err(|e| TokenError::Config(format!("token URL: {e}")))?;
-        if !(matches!(parsed.scheme(), "http" | "https") && is_loopback(&parsed)) {
-            return Err(TokenError::Config(
-                "only a loopback token URL can replace the Google token endpoint".into(),
-            ));
-        }
-        self.token_url = parsed;
+        self.token_url = loopback_url(url)?;
         Ok(self)
     }
 
@@ -535,75 +689,11 @@ impl ServiceAccountFetcher {
             ("assertion", assertion.as_str()),
         ];
         tracing::debug!("requesting a Google access token for the service account");
-        let mut response = self
-            .http
-            .post(self.token_url.clone())
-            .header(reqwest::header::ACCEPT, "application/json")
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| TokenError::Transport(describe_reqwest_error(&e.without_url())))?;
-        let status = response.status();
-        let (bytes, truncated) = read_limited(&mut response, TOKEN_RESPONSE_LIMIT)
-            .await
-            .map_err(|e| TokenError::Transport(e.to_string()))?;
-        let bytes = Zeroizing::new(bytes);
-        let scrub = |text: &str| {
-            let text = text.replace(assertion.as_str(), "***");
-            crate::scrub::scrub_secrets(&text)
-        };
-
-        if !status.is_success() {
-            let parsed = serde_json::from_slice::<TokenErrorResponse>(&bytes).ok();
-            let (error, description) = match parsed {
-                Some(parsed) => (
-                    parsed.error.unwrap_or_default(),
-                    parsed.error_description.unwrap_or_default(),
-                ),
-                None => (String::new(), String::from_utf8_lossy(&bytes).into_owned()),
-            };
-            // Код ошибки OAuth — короткий идентификатор; всё прочее — в описание.
-            let error = if error.len() <= 64
-                && error
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-            {
-                error
-            } else {
-                String::new()
-            };
-            return Err(TokenError::Rejected {
-                status: status.as_u16(),
-                error,
-                description: truncate(&scrub(description.trim()), MAX_ERROR_DESCRIPTION),
-            });
-        }
-        if truncated {
-            return Err(TokenError::InvalidResponse(format!(
-                "the response is larger than {TOKEN_RESPONSE_LIMIT} bytes"
-            )));
-        }
-        let mut parsed: TokenResponse = serde_json::from_slice(&bytes)
-            .map_err(|_| TokenError::InvalidResponse("not a JSON token response".into()))?;
-        if let Some(kind) = &parsed.token_type
-            && !kind.eq_ignore_ascii_case("bearer")
-        {
-            return Err(TokenError::InvalidResponse(format!(
-                "token type `{}` is not Bearer",
-                truncate(&scrub(kind), 32)
-            )));
-        }
-        let token = Zeroizing::new(parsed.access_token.take().unwrap_or_default());
-        // Токен уходит в заголовок: только видимые ASCII-символы без пробелов.
-        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(TokenError::InvalidResponse(
-                "the response has no usable access_token".into(),
-            ));
-        }
-        let expires_in = Duration::from_secs(parsed.expires_in.unwrap_or(3600));
+        let grant =
+            post_token_form(&self.http, &self.token_url, &form, &[assertion.as_str()]).await?;
         Ok(FetchedToken {
-            token: AccessToken(token),
-            expires_in,
+            token: grant.token,
+            expires_in: grant.expires_in,
         })
     }
 }
@@ -658,6 +748,22 @@ mod tests {
                 .all(|s| s.starts_with("https://www.googleapis.com/auth/"))
         );
         assert!(REFRESH_MARGIN < MAX_TOKEN_LIFETIME);
+        // Широкая область Google Cloud — только у сервисов со своим источником токенов.
+        assert!(!SCOPES.contains(&SCOPE_CLOUD_PLATFORM));
+        for (service, scopes) in SERVICE_SCOPES {
+            assert!(crate::spec::find_api(service).is_some(), "{service}");
+            assert!(!scopes.is_empty(), "{service}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_tokens_return_the_error() {
+        let source = UnavailableTokens::new(TokenError::Config("no scope".into()));
+        assert_eq!(
+            source.token().await.unwrap_err(),
+            TokenError::Config("no scope".into())
+        );
+        assert!(source.known_tokens().is_empty());
     }
 
     #[test]

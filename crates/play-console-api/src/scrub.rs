@@ -7,6 +7,7 @@
 //! - access token Google (`ya29.…`);
 //! - значение после `Bearer `;
 //! - JWT (`eyJ….eyJ….…`), например отражённое утверждение сервисного аккаунта;
+//! - refresh token Google (`1//…`) и client secret OAuth-клиентов (`GOCSPX-…`);
 //! - PEM-блоки приватных ключей, в том числе внутри JSON (с `\n` вместо переводов строк);
 //! - адреса resumable-сессий загрузки (`…?upload_id=…`): адрес сессии сам даёт право
 //!   загружать, он заменяется целиком.
@@ -28,6 +29,8 @@ pub fn scrub_secrets(text: &str) -> String {
     let text = scrub_after_prefix(&text, "ya29.", 8, true);
     let text = scrub_after_prefix(&text, "Bearer ", 8, false);
     let text = scrub_after_prefix(&text, "bearer ", 8, false);
+    let text = scrub_after_prefix(&text, "1//", 20, false);
+    let text = scrub_after_prefix(&text, "GOCSPX-", 10, false);
     let text = scrub_upload_sessions(&text);
     scrub_jwts(&text)
 }
@@ -195,6 +198,18 @@ mod tests {
             scrub_secrets("ya29.x and Bearer abc"),
             "ya29.x and Bearer abc"
         );
+    }
+
+    #[test]
+    fn scrubs_refresh_tokens_and_client_secrets() {
+        let refresh = ["1//", "0gAbCdEfGhIjKlMnOpQrStUvWxYz"].concat();
+        let secret = ["GOCSPX-", "AbCdEfGhIjKlMnOp"].concat();
+        assert_eq!(
+            scrub_secrets(&format!("refresh {refresh} secret {secret}.")),
+            "refresh 1//*** secret GOCSPX-***"
+        );
+        // Короткие совпадения не трогаются.
+        assert_eq!(scrub_secrets("path v1//x"), "path v1//x");
     }
 
     #[test]

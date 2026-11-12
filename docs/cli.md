@@ -4,10 +4,10 @@
 
 | Команда | Что делает |
 | --- | --- |
-| [`auth login`](#auth-login), [`auth status`](#auth-status), [`auth logout`](#auth-logout) | Ключ сервисного аккаунта профиля в системном хранилище. |
+| [`auth login`](#auth-login), [`auth status`](#auth-status), [`auth logout`](#auth-logout) | Вход профиля: ключ сервисного аккаунта в системном хранилище, gcloud impersonation без ключа или свой Google-аккаунт через свой OAuth-клиент. |
 | [`connect`](#connect) | Регистрация сервера в Claude Code или Codex (и сохранение ключа, если его нет). |
 | [`key exec`](#key-exec) | Запуск другой программы (fastlane, gcloud) с ключом профиля во временном файле. |
-| [`serve`](#serve) | MCP-сервер через stdio. |
+| [`serve`](#serve) | MCP-сервер через stdio или HTTP (`--http`). |
 | [`toolsets`](#toolsets) | Наборы инструментов и число инструментов по уровням доступа. |
 | [`tools list`, `tools check`](#tools) | Инструменты, которые зарегистрирует сервер, и проверка файлов `tools.toml`. |
 
@@ -15,19 +15,25 @@
 
 ## Профили
 
-Профиль — это один сервисный аккаунт Google Cloud, приглашённый в кабинет разработчика Play Console: его JSON-ключ и настройки.
+Профиль — это один сервисный аккаунт Google Cloud, приглашённый в кабинет разработчика Play Console, способ входа и настройки. Способ входа (`type` в `profiles.toml`):
 
-- Ключ хранится только в системном хранилище: Keychain в macOS, Secret Service в Linux (GNOME Keyring, KDE Wallet, KeePassXC). Запись — сервис `dev.filipov.play-console-mcp`, учётная запись — имя профиля. Файлового хранилища нет: в Linux без Secret Service команды завершаются ошибкой с подсказкой.
-- Несекретные настройки — в `~/.config/play-console-mcp/profiles.toml` (в Linux — `$XDG_CONFIG_HOME/play-console-mcp/`, если переменная задана; в macOS тоже `~/.config`), раздел `[profiles.<имя>]`: адрес сервисного аккаунта (`client_email`) и проект (`project_id`) — для `auth status`, имена пакетов по умолчанию (`packages`), бакет отчётов (`reports_bucket`), MCP-клиент, в котором профиль подключён командой `connect` (`client`), и настройки доступа по умолчанию (`allow_write`, `allow_destructive`, `toolsets`, `dynamic_toolsets`).
+- `service-account` (по умолчанию) — JSON-ключ сервисного аккаунта в системном хранилище;
+- `gcloud` — [gcloud impersonation](service-account.md#вход-без-ключа-gcloud-impersonation): токены сервисного аккаунта выдаёт Google Cloud CLI, в которую вы вошли своим аккаунтом; ключа нет, в системном хранилище ничего;
+- `oauth` — [ваш собственный Google-аккаунт через ваш OAuth-клиент](service-account.md#вход-под-своим-google-аккаунтом-свой-oauth-клиент): в системном хранилище OAuth-клиент, refresh token и выданные области, в `profiles.toml` — только тип и проект клиента.
+
+- Ключ хранится только в системном хранилище: Keychain в macOS, Secret Service в Linux (GNOME Keyring, KDE Wallet, KeePassXC), Credential Manager в Windows. Запись — сервис `dev.filipov.play-console-mcp`, учётная запись — имя профиля (в Windows ключ занимает несколько записей, см. [Безопасность](security.md#ключ-сервисного-аккаунта-и-access-token)). Файлового хранилища нет: в Linux без Secret Service команды завершаются ошибкой с подсказкой.
+- Несекретные настройки — в `~/.config/play-console-mcp/profiles.toml` (в Linux — `$XDG_CONFIG_HOME/play-console-mcp/`, если переменная задана; в macOS тоже `~/.config`; в Windows — `%APPDATA%\play-console-mcp\profiles.toml`), раздел `[profiles.<имя>]`: способ входа (`type`, не записывается для `service-account`), адрес сервисного аккаунта (`client_email`) и проект (`project_id`), путь к gcloud (`gcloud`, только для `type = "gcloud"`), имена пакетов по умолчанию (`packages`), бакет отчётов (`reports_bucket`), MCP-клиент, в котором профиль подключён командой `connect` (`client`), и настройки доступа по умолчанию (`allow_write`, `allow_destructive`, `toolsets`, `dynamic_toolsets`).
 - Имя профиля — флаг `--profile`, иначе переменная окружения `PLAY_CONSOLE_MCP_PROFILE`, иначе `default`. Сам ключ из переменных окружения, `GOOGLE_APPLICATION_CREDENTIALS`, `.env` и файлов gcloud не читается.
 - Ни одна команда не выводит ключ и access token.
 
 ## auth login
 
-Сохраняет JSON-ключ сервисного аккаунта для профиля.
+Сохраняет JSON-ключ сервисного аккаунта для профиля, настраивает вход без ключа через gcloud impersonation или входит под вашим Google-аккаунтом через ваш OAuth-клиент.
 
 ```
-play-console-mcp auth login [--profile <имя>] [--key-file <путь> | --key-stdin]
+play-console-mcp auth login [--profile <имя>]
+    [--key-file <путь> | --key-stdin | --impersonate <адрес сервисного аккаунта> [--gcloud <путь>]
+     | --oauth-client <client_secret.json> [--oauth-scope <область>]...]
     [--package <имя пакета>]... [--reports-bucket <бакет>] [--no-verify]
     [--no-browser] [--silent]
 ```
@@ -35,9 +41,13 @@ play-console-mcp auth login [--profile <имя>] [--key-file <путь> | --key-
 - `--key-file` — путь к JSON-ключу (Google Cloud console → IAM & Admin → Service accounts → Keys → Add key → JSON). Без `--key-file` и `--key-stdin` в терминале запускается пошаговая настройка (ниже).
 - `--key-stdin` — прочитать ключ из stdin, например из CLI менеджера паролей: `pass show gplay/key.json | play-console-mcp auth login --key-stdin`.
 - Ключ проверяется до сохранения: `type: service_account`, `client_email`, приватный ключ RSA, `token_uri` на `oauth2.googleapis.com`, размер не больше 16 КиБ. Содержимое ключа аргументом командной строки не передаётся.
+- `--impersonate` — вход без ключа: токены этого сервисного аккаунта выдаёт gcloud (`gcloud auth print-access-token --impersonate-service-account`). Нужны `gcloud auth login` и роль Service Account Token Creator на сервисном аккаунте ([Вход без ключа](service-account.md#вход-без-ключа-gcloud-impersonation)). В профиль записываются только адрес сервисного аккаунта и путь к gcloud; ключ, сохранённый в профиле раньше, удаляется из хранилища.
+- `--gcloud` — путь к gcloud для `--impersonate`; без флага берётся gcloud из `PATH`. Путь запоминается абсолютным: MCP-клиент может запустить сервер с другим `PATH`.
+- `--oauth-client` — вход под вашим Google-аккаунтом через ваш OAuth-клиент типа Desktop app: путь к его JSON (`client_secret_….json`). Открывается страница согласия Google, код возвращается на `http://127.0.0.1:<порт>/` этой машины (PKCE); по SSH, без графической сессии и с `--no-browser` ссылка печатается, а адрес, на котором остановился браузер, нужно вставить в терминал. В хранилище записываются клиент, refresh token и выданные области, в профиль — `type = "oauth"` и проект клиента ([Свой OAuth-клиент](service-account.md#вход-под-своим-google-аккаунтом-свой-oauth-клиент)). С `--silent` не работает.
+- `--oauth-scope` — дополнительная область для `--oauth-client` (повторяемый флаг), например `https://www.googleapis.com/auth/cloud-platform` для других API Google. Области фиксируются при входе.
 - `--package` — имена пакетов по умолчанию (повторяемый флаг или через запятую); заменяет пакеты, сохранённые в профиле. Сервер называет их агенту в инструкциях, инструменты всё равно принимают `packageName` явно.
 - `--reports-bucket` — бакет Cloud Storage с отчётами Play Console (`pubsite_prod_rev_…`, можно с `gs://`): Play Console → Download reports → Copy Cloud Storage URI ([Бакет отчётов](service-account.md#бакет-отчётов)).
-- `--no-verify` — сохранить ключ без проверки. Без флага сервер получает access token и выполняет `GET /v1beta1/apps:search` к Play Developer Reporting API; если проверка не прошла, ничего не сохраняется.
+- `--no-verify` — сохранить ключ (или профиль gcloud) без проверки. Без флага сервер получает access token (с `--impersonate` — через gcloud) и выполняет `GET /v1beta1/apps:search` к Play Developer Reporting API; если проверка не прошла, ничего не сохраняется.
 - `--no-browser` — не открывать ссылки пошаговой настройки в браузере, только печатать.
 - `--silent` — тихий режим для скриптов и агентов: ни вопросов, ни браузера, ни пошаговой настройки, ничего не печатается, кроме ошибок (в stderr). Ключ — только из `--key-file` или `--key-stdin`; результат — код возврата.
 
@@ -63,9 +73,9 @@ play-console-mcp auth login [--profile <имя>] [--key-file <путь> | --key-
 play-console-mcp auth status [--profile <имя>] [--check] [--json]
 ```
 
-Показывает профиль, адрес сервисного аккаунта в маске, проект, есть ли ключ в системном хранилище, пакеты, бакет отчётов и сохранённые настройки доступа. С `--check` ещё получает access token и выполняет `GET /v1beta1/apps:search` к Play Developer Reporting API (статус и число видимых приложений). `--json` печатает то же объектом JSON (поля `ready`, `problems` и др.).
+Показывает профиль, способ входа (`Sign-in`), адрес сервисного аккаунта в маске (у профиля `oauth` — client id OAuth-клиента в маске и выданные области), проект, есть ли ключ в системном хранилище (у профиля gcloud — путь к gcloud), пакеты, бакет отчётов и сохранённые настройки доступа. С `--check` ещё получает access token и выполняет `GET /v1beta1/apps:search` к Play Developer Reporting API (статус и число видимых приложений). `--json` печатает то же объектом JSON (поля `type`, `ready`, `problems` и др.).
 
-Код возврата ненулевой, если профиль не готов к работе: нет ключа в хранилище, хранилище недоступно или проверка не прошла.
+Код возврата ненулевой, если профиль не готов к работе: нет ключа в хранилище, хранилище недоступно, gcloud не найден по сохранённому пути или проверка не прошла.
 
 ## auth logout
 
@@ -73,7 +83,7 @@ play-console-mcp auth status [--profile <имя>] [--check] [--json]
 play-console-mcp auth logout [--profile <имя>] [--forget]
 ```
 
-Удаляет ключ профиля из системного хранилища. Настройки профиля остаются; `--forget` удаляет и их. В Google Cloud ключ остаётся действующим, пока вы его не удалите ([Отзыв ключа](service-account.md#отзыв-ключа)).
+Удаляет ключ (или вход через OAuth-клиент) профиля из системного хранилища. Настройки профиля остаются; `--forget` удаляет и их, а вход через OAuth-клиент ещё и отзывает в Google (доступ клиента к аккаунту снимается целиком, в том числе у других профилей с тем же клиентом и аккаунтом). Без `--forget` доступ клиента остаётся в Google до отзыва на странице [Сторонние приложения и сервисы](https://myaccount.google.com/connections). В Google Cloud ключ остаётся действующим, пока вы его не удалите ([Отзыв ключа](service-account.md#отзыв-ключа)). У профиля gcloud в хранилище ничего нет: профиль перестаёт работать после `--forget` или выхода из gcloud.
 
 ## connect
 
@@ -81,7 +91,7 @@ play-console-mcp auth logout [--profile <имя>] [--forget]
 
 ```
 play-console-mcp connect <claude-code|codex> [--profile <имя>] [--name <имя сервера>]
-    [--scope user|project|local] [--key-file <путь>]
+    [--scope user|project|local] [--key-file <путь> | --impersonate <адрес> [--gcloud <путь>]]
     [--allow-write] [--allow-destructive] [--toolsets <набор,...>] [--no-dynamic-toolsets]
     [--allow-path <каталог>]... [--yes] [--force] [--dry-run] [--no-verify] [--no-browser]
     [--silent]
@@ -92,6 +102,7 @@ play-console-mcp connect <claude-code|codex> [--profile <имя>] [--name <им�
 - Если у профиля уже есть ключ в системном хранилище и он проходит проверку (access token и `GET /v1beta1/apps:search`), он используется как есть. Повторный `connect` с другими флагами меняет только настройки профиля и запись в клиенте.
 - Если ключа нет (или сохранённый не работает), команда спрашивает, есть ли уже файл ключа, и если нет — проводит по шагам, открывая каждую страницу в браузере, так же, как `auth login` ([Пошаговая настройка](#пошаговая-настройка)). Ключ проверяется и сохраняется так же, как в `auth login`; если проверка не прошла, ничего не сохраняется.
 - `--key-file` заменяет сохранённый ключ профиля ключом из файла. Без терминала (CI, скрипты) и с `--silent` ключ можно передать только через `--key-file`.
+- `--impersonate <адрес>` (и `--gcloud <путь>`) вместо ключа настраивает вход через gcloud impersonation, как `auth login --impersonate`. Профиль gcloud, который уже проходит проверку, повторный `connect` оставляет как есть; если проверка не прошла, команда завершается ошибкой с подсказкой, а не предлагает ключ.
 - `--silent` — тихий режим: ни вопросов, ни браузера, ни пошаговой настройки, ничего не печатается, кроме ошибок. Запись в клиент — как с `--yes`: чужая запись с тем же именем без `--force` не заменяется. Вместе с `--dry-run` не используется.
 - `--no-verify` — не проверять ключ запросом к API.
 - В самом конце, если ключ читался из файла в этом запуске, команда один раз предлагает удалить файл (по умолчанию — нет).
@@ -124,11 +135,13 @@ play-console-mcp connect codex --profile ci --key-file ./service-account.json --
 
 Запускает команду с ключом профиля во временном файле — для программ, которым нужен JSON-ключ сервисного аккаунта: fastlane `supply`, `gcloud`, Terraform, клиентские библиотеки Google.
 
+У профилей gcloud и `oauth` ключа нет, и `key exec` завершается ошибкой. Для gcloud запускайте такие программы с той же impersonation (`gcloud --impersonate-service-account=<адрес> …`, для клиентских библиотек — `gcloud auth application-default login --impersonate-service-account=<адрес>`).
+
 ```
 play-console-mcp key exec [--profile <имя>] [--env <ИМЯ>]... -- <команда> [аргументы...]
 ```
 
-- Ключ записывается в новый файл `service-account.json` с правами 0600 в новом временном каталоге с правами 0700.
+- Ключ записывается в новый файл `service-account.json` с правами 0600 в новом временном каталоге с правами 0700. В Windows вместо режимов — ACL: доступ к каталогу и файлу только у текущего пользователя.
 - Команда запускается без оболочки, stdin наследуется, путь к файлу передаётся в переменных окружения:
 
 | Переменная | Для чего |
@@ -149,11 +162,17 @@ play-console-mcp key exec --profile work --env JSON_KEY_PATH -- ./scripts/upload
 
 - В stdout и stderr команды на `***` заменяются ключ (весь JSON, приватный ключ целиком, по строкам и в base64), `client_email`, `private_key_id` и access token Google (`ya29.…`). Это страховка от случайного вывода, а не граница безопасности: не выводите ключ.
 - Файл и каталог удаляются после завершения команды — и при ошибке, и при ненулевом коде, и при прерывании: Ctrl-C команда получает от терминала, SIGTERM и SIGHUP пересылаются ей. От принудительного завершения (`kill -9`) защиты нет: тогда каталог останется во временном каталоге пользователя.
+- В Windows Ctrl+C и Ctrl+Break команда получает от консоли сама. Команда и запущенные ею процессы работают в объекте задания: когда команда завершилась или закрывается окно консоли (выход из системы, выключение), оставшиеся процессы останавливаются и файл удаляется. Команда без расширения ищется и как `.cmd` и `.bat` (`gcloud` → `gcloud.cmd`). Переменные в аргументах подставляет оболочка, которую вы запустите сами, например PowerShell (пример — для запуска из PowerShell: одинарные кавычки не дают внешней оболочке подставить переменную раньше времени):
+
+```powershell
+play-console-mcp key exec --profile work -- powershell -NoProfile -Command 'gcloud auth activate-service-account --key-file $env:GOOGLE_APPLICATION_CREDENTIALS'
+```
+
 - Код завершения — код команды.
 
 ## serve
 
-Запускает MCP-сервер через stdio. stdout занят протоколом MCP, логи и ошибки запуска — только в stderr.
+Запускает MCP-сервер через stdio. stdout занят протоколом MCP, логи и ошибки запуска — только в stderr. С `--http` — MCP-сервер по HTTP для удалённых клиентов ([ниже](#serve---http)).
 
 ```
 play-console-mcp serve [--profile <имя>] [--allow-write] [--allow-destructive]
@@ -178,6 +197,23 @@ play-console-mcp serve [--profile <имя>] [--allow-write] [--allow-destructive
 Ответ — JSON-ответ API Google как есть. Если есть следующая страница, ответ оборачивается: `{"result": <ответ>, "pagination": {"next_page_token": <токен>, "pass_as": <аргумент>}}`. Ошибки API возвращаются результатом с `isError: true`: HTTP-статус, статус и сообщение Google, причины и подсказка.
 
 Наборы, уровни доступа, edits, составные инструменты и промпты — в [MCP-инструментах](tools.md).
+
+### serve --http
+
+```
+play-console-mcp serve --http --access-tokens <путь> [--key-file <путь>] [--listen <IP:порт>]
+    [--allowed-host <имя>]... [--allowed-origin <origin>]... [--max-request-bytes <байты>]
+    [--profile <имя>] [--allow-write] [--allow-destructive] [--toolsets <набор,...>|all]
+    [--tools-file <путь>]... [--allow-path <каталог>]... [--timeout <секунды>]
+    [--max-response-bytes <байты>] [--log-level <уровень>]
+```
+
+- `POST /mcp` (Streamable HTTP без сессий) и `GET /health`; адрес по умолчанию `127.0.0.1:8768`.
+- Ключ остаётся на сервере: из системного хранилища по `--profile` или из файла секрета `--key-file` (`0600` или `0400`, только в HTTP-режиме).
+- Клиенты присылают `Authorization: Bearer <токен доступа>`; `--access-tokens` — TOML-файл с SHA-256 токенов, уровнем доступа и наборами каждого. `--allow-write` и `--allow-destructive` — потолок для токенов, `--toolsets` — наборы для токенов без своих.
+- Инструменты с файлами — только с каталогами сервера из `--allow-path`; пользовательские инструменты — только из `--tools-file`. `--dynamic-toolsets` и `--status` с `--http` не сочетаются.
+
+Формат файла токенов, Docker и подключение клиентов — в [HTTP-режиме и Docker](http.md).
 
 ## toolsets
 

@@ -122,7 +122,12 @@ struct Entry {
     /// Область записи; `None`, если строку не разобрать.
     scope: Option<Scope>,
     command: Option<String>,
+    /// Аргументы по пробелам: только для поиска `--profile`, у имени профиля пробелов нет.
     args: Vec<String>,
+    /// Строка `Args:` как есть. Claude Code склеивает аргументы через пробел без кавычек,
+    /// поэтому аргумент с пробелом (`--allow-path` в `C:\Users\Jane Doe\...`) по пробелам
+    /// обратно не делится: команду сравниваем со склеенными так же аргументами.
+    args_line: String,
 }
 
 impl Entry {
@@ -148,14 +153,12 @@ impl Entry {
                 _ => None,
             }
         });
+        let args_line = field("Args:").unwrap_or_default();
         Some(Self {
             scope,
             command: field("Command:").map(str::to_owned),
-            args: field("Args:")
-                .unwrap_or_default()
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
+            args: args_line.split_whitespace().map(str::to_owned).collect(),
+            args_line: args_line.to_owned(),
         })
     }
 
@@ -172,7 +175,7 @@ impl Entry {
     fn is_same(&self, scope: Scope, spec: &ServerSpec) -> bool {
         self.scope == Some(scope)
             && self.command.as_deref() == Some(spec.command.as_str())
-            && self.args == spec.args
+            && self.args_line == spec.args.join(" ")
     }
 }
 
@@ -451,6 +454,30 @@ mod tests {
             ..same
         };
         assert!(!unknown_scope.is_same(Scope::User, &spec()));
+    }
+
+    #[test]
+    fn same_command_with_spaces_in_paths() {
+        let dir = r"C:\Users\Jane Doe\My Projects\app";
+        let mut spec = spec();
+        spec.args.extend(["--allow-path".into(), dir.into()]);
+        let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+        let entry = Entry::parse(&get_output(TEST_EXE, &args)).unwrap();
+        assert!(entry.is_same(Scope::User, &spec));
+        assert_eq!(entry.existing("default"), Existing::SameProfile);
+
+        // Другой каталог — другая команда, даже если части совпадают.
+        let mut other = spec.clone();
+        other.args.pop();
+        other.args.push(r"C:\Users\Jane".into());
+        assert!(!entry.is_same(Scope::User, &other));
+        let mut split = spec.clone();
+        split.args.pop();
+        split
+            .args
+            .extend([r"C:\Users\Jane".into(), r"Doe\My Projects\app".into()]);
+        // Склеенные строки совпадают: Claude Code не различает такие команды и сам.
+        assert!(entry.is_same(Scope::User, &split));
     }
 
     #[test]

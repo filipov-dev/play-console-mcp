@@ -1,6 +1,6 @@
 # Установка и обновление
 
-`play-console-mcp` — один бинарник: и MCP-сервер (`serve`), и CLI для настройки (`connect`, `auth`, `key exec`, `tools`, `toolsets`). Готовые сборки есть для macOS и Linux.
+`play-console-mcp` — один бинарник: и MCP-сервер (`serve`), и CLI для настройки (`connect`, `auth`, `key exec`, `tools`, `toolsets`). Готовые сборки есть для macOS, Linux и Windows.
 
 ## Платформы
 
@@ -9,8 +9,7 @@
 | macOS, Apple silicon и Intel | универсальный бинарник, подписан Developer ID и нотаризован | Keychain |
 | Linux x86_64 | статический бинарник (musl), без зависимостей | Secret Service |
 | Linux aarch64 | статический бинарник (musl), без зависимостей | Secret Service |
-
-Готовых сборок для Windows пока нет.
+| Windows x86_64 | архив `.zip`, статический CRT (Visual C++ Redistributable не нужен), без подписи кода | Credential Manager |
 
 Linux-бинарник собран статически: ему не нужны glibc определённой версии, `libdbus-1`, OpenSSL и другие системные библиотеки, он запускается в любом дистрибутиве, включая Alpine и slim-образы. Для HTTPS-запросов к API Google нужны корневые сертификаты системы (пакет `ca-certificates`).
 
@@ -78,7 +77,7 @@ brew uninstall filipov-dev/tap/play-console-mcp
 
 ## Готовый архив
 
-Архивы и файл `SHA256SUMS` публикуются на [странице релизов](https://sourcecraft.dev/filipov-dev/play-console-mcp/releases). Имя архива: `play-console-mcp-<тег>-<платформа>.tar.gz`, например `play-console-mcp-v0.1.0-linux-x86_64.tar.gz`. Внутри — каталог с бинарником `play-console-mcp`, `README.md` и лицензиями.
+Архивы и файл `SHA256SUMS` публикуются на [странице релизов](https://sourcecraft.dev/filipov-dev/play-console-mcp/releases). Имя архива: `play-console-mcp-<тег>-<платформа>.tar.gz`, например `play-console-mcp-v0.1.0-linux-x86_64.tar.gz` (для Windows — `.zip`, см. [Windows](#windows)). Внутри — каталог с бинарником `play-console-mcp`, `README.md` и лицензиями.
 
 Проверьте контрольную сумму (из каталога, куда скачаны архив и `SHA256SUMS`):
 
@@ -106,6 +105,50 @@ play-console-mcp --version
 codesign --verify --strict --verbose=2 /usr/local/bin/play-console-mcp
 codesign -dv --verbose=2 /usr/local/bin/play-console-mcp
 ```
+
+## Windows
+
+Для Windows есть только архив `play-console-mcp-<тег>-windows-x86_64.zip` на [странице релизов](https://sourcecraft.dev/filipov-dev/play-console-mcp/releases): установочный скрипт и Homebrew Windows не поддерживают. Внутри архива — каталог с `play-console-mcp.exe`, `README.md` и лицензиями. Бинарнику не нужен Visual C++ Redistributable и другие библиотеки.
+
+Скачайте архив и `SHA256SUMS` в один каталог и выполните в PowerShell из него (тег замените на нужный):
+
+```powershell
+$tag = 'v0.2.0'
+$zip = "play-console-mcp-$tag-windows-x86_64.zip"
+
+# Контрольная сумма: значение должно совпасть со строкой архива в SHA256SUMS
+(Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+Select-String -SimpleMatch $zip SHA256SUMS
+
+# Распаковка и установка в профиль пользователя (права администратора не нужны)
+Unblock-File $zip
+Expand-Archive $zip -DestinationPath "$env:TEMP\play-console-mcp" -Force
+$dir = "$env:LOCALAPPDATA\Programs\play-console-mcp"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Copy-Item "$env:TEMP\play-console-mcp\play-console-mcp-$tag-windows-x86_64\play-console-mcp.exe" $dir -Force
+```
+
+Добавьте каталог в `PATH` пользователя (один раз) и откройте новое окно терминала:
+
+```powershell
+$dir = "$env:LOCALAPPDATA\Programs\play-console-mcp"
+$path = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (($path -split ';') -notcontains $dir) {
+  [Environment]::SetEnvironmentVariable('Path', "$path;$dir", 'User')
+}
+```
+
+```powershell
+play-console-mcp --version
+```
+
+Бинарник не подписан сертификатом подписи кода. Если открыть его из Проводника или из браузера, SmartScreen может показать «Система Windows защитила ваш компьютер»: проверьте контрольную сумму и нажмите «Подробнее» → «Выполнить в любом случае». `Unblock-File` снимает с архива отметку «загружено из интернета», и распакованный бинарник её не получает. В Windows 11 со включённым Smart App Control неподписанные программы блокируются без возможности запуска — используйте другую машину или соберите бинарник из исходников.
+
+Ключи хранятся в Windows Credential Manager (общие учётные данные `<профиль>.dev.filipov.play-console-mcp`; ключ не помещается в одну запись и занимает несколько: см. [Безопасность](security.md#ключ-сервисного-аккаунта-и-access-token)), настройки профилей — в `%APPDATA%\play-console-mcp\profiles.toml`.
+
+Чтобы обновиться, замените `play-console-mcp.exe` новым по тому же пути: конфигурацию клиентов трогать не нужно. Пока MCP-клиент держит сервер запущенным, файл занят — закройте клиент или сначала переименуйте старый файл (`Rename-Item play-console-mcp.exe play-console-mcp.old.exe`; переименовать запущенный файл Windows разрешает) и удалите его после перезапуска клиента.
+
+Особенности `connect`, `key exec` и Credential Manager в Windows — в разделе [Подключение к MCP-клиентам](clients.md#windows).
 
 ## Из исходников
 

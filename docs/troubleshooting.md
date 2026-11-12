@@ -67,7 +67,32 @@ play-console-mcp auth login --profile <профиль> --key-file ~/Downloads/se
 
 ## Организация не даёт создать ключ
 
-Create new key в Google Cloud выдаёт ошибку о политике организации (`iam.disableServiceAccountKeyCreation`). Попросите администратора разрешить ключи для отдельного проекта или создайте проект вне организации — [Если организация запрещает ключи](service-account.md#если-организация-запрещает-ключи). Вход без JSON-ключа в этой версии не поддерживается.
+Create new key в Google Cloud выдаёт ошибку о политике организации (`iam.disableServiceAccountKeyCreation`). Войдите без ключа через [gcloud impersonation](service-account.md#вход-без-ключа-gcloud-impersonation), попросите администратора разрешить ключи для отдельного проекта или создайте проект вне организации — [Если организация запрещает ключи](service-account.md#если-организация-запрещает-ключи).
+
+## gcloud impersonation
+
+Ошибки профиля gcloud (`auth login --impersonate`) начинаются с `could not get an access token through gcloud impersonation` и содержат подсказку и обрезанный вывод gcloud:
+
+- **`gcloud (the Google Cloud CLI) was not found`** — gcloud не установлен или не найден по сохранённому пути (например, после переустановки). Установите [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) и повторите `auth login --impersonate <адрес>` (при необходимости с `--gcloud <путь>`): путь в профиле обновится.
+- **`gcloud is not signed in or the sign-in has expired`** — выполните `gcloud auth login` (в терминале, не через агента) и повторите запрос. Если организация требует периодически входить заново, это повторяется.
+- **`Your gcloud account may not impersonate …`** (`PERMISSION_DENIED`, `iam.serviceAccounts.getAccessToken`) — вашему аккаунту не выдана роль Service Account Token Creator на сервисном аккаунте или она ещё не применилась (несколько минут). Проверьте и аккаунт gcloud: `gcloud auth list` показывает активный.
+- **`The IAM Service Account Credentials API … is not enabled`** — включите iamcredentials.googleapis.com в проекте сервисного аккаунта.
+- **`gcloud did not finish in 60 seconds`** — gcloud завис (например, ждёт сеть или обновление компонентов). Проверьте, что `gcloud auth print-access-token --impersonate-service-account=<адрес>` работает в терминале.
+
+Токен выдан, но API отвечает `403` — значит, сервисный аккаунт не приглашён в Play Console или у него нет прав: см. [Нет доступа: HTTP 403](#нет-доступа-http-403).
+
+## Вход через OAuth-клиент
+
+Ошибки профиля `oauth` (`auth login --oauth-client`):
+
+- **`this client is of type Web application`** или **`the installed object is missing`** — нужен JSON клиента типа Desktop app ([Свой OAuth-клиент](service-account.md#вход-под-своим-google-аккаунтом-свой-oauth-клиент)).
+- **`Google did not grant access (access_denied)`** — вход отменён или аккаунт не добавлен в тестовые пользователи приложения в режиме Testing (Google Auth Platform → Audience → Test users).
+- **`Google did not grant access to …`** — на странице согласия снята галочка у одной из областей. Войдите снова и разрешите все доступы.
+- **`invalid_grant` и `The saved sign-in has expired or was revoked`** — refresh token истёк или отозван. В режиме Testing он живёт 7 дней: войдите снова (`auth login --oauth-client …`) или переведите приложение в режим In production.
+- **`invalid_client`** — клиент удалён, выключен или его секрет сброшен: скачайте JSON клиента заново и войдите снова.
+- **`does not include the scope …`** — запрошена область, на которую не было согласия при входе (например, другим API Google). Войдите снова с `--oauth-scope <область>`.
+- **HTTP 403 `your Google account has no access to Play Console`** — аккаунт, которым вы вошли, не пользователь этого кабинета Play Console, или в проекте OAuth-клиента не включены Google Play Android Developer API и Google Play Developer Reporting API.
+- Браузер на другой машине и страница `127.0.0.1` не открылась — это ожидаемо: скопируйте адрес из адресной строки и вставьте в терминал, где ждёт `auth login`.
 
 ## Конфликт edit и один активный edit
 
@@ -132,6 +157,14 @@ macOS может спросить, разрешить ли `play-console-mcp` д
 Бинарник из Homebrew и релизных архивов подписан Developer ID, поэтому после обновления разрешение, как правило, сохраняется. Бинарник, собранный из исходников, не подписан: после пересборки macOS может считать его новой программой и спросить снова.
 
 Когда сервер запускает MCP-клиент, окно с вопросом появляется поверх других окон, а клиент ждёт ответа. Если клиент пишет, что сервер не запустился или не ответил, проверьте, нет ли такого окна. По SSH связка ключей входа может быть заблокирована: разблокируйте её (`security unlock-keychain`) или выполните `connect` в обычном сеансе.
+
+## Windows: Credential Manager недоступен
+
+В Windows Credential Manager есть только в сеансе, вошедшем с паролем: в SSH-сеансе со входом по ключу, в службе или задаче планировщика без сохранённого пароля `auth`, `connect` и `serve` падают с ошибкой «A specified logon session does not exist». Выполните `connect` и запускайте MCP-клиент в обычном сеансе пользователя ([Windows](clients.md#windows)).
+
+## Windows: SmartScreen не даёт запустить бинарник
+
+Бинарник для Windows не подписан сертификатом подписи кода. Если SmartScreen показывает «Система Windows защитила ваш компьютер», проверьте контрольную сумму архива по `SHA256SUMS` и нажмите «Подробнее» → «Выполнить в любом случае»; чтобы предупреждение не появлялось, перед распаковкой выполните `Unblock-File` для архива ([Установка: Windows](install.md#windows)). Smart App Control в Windows 11 блокирует неподписанные программы без возможности запуска.
 
 ## Агенту не хватает инструмента
 

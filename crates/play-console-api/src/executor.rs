@@ -9,7 +9,10 @@
 //! - путь проверяется [`validate_relative_path`] и приклеивается к корню сервиса, поэтому
 //!   запрос не уходит на другой хост;
 //! - заголовок `Authorization: Bearer <token>` формируется только здесь из [`TokenSource`],
-//!   запрос не может его переопределить; заголовок помечен как чувствительный;
+//!   запрос не может его переопределить; заголовок помечен как чувствительный. Источник
+//!   токенов выбирается по сервису ([`ClientConfig::service_tokens`], иначе общий
+//!   [`ClientConfig::tokens`]): так токены API Google Play не получают лишних областей,
+//!   нужных другим API (`cloud-platform` у Firebase App Distribution);
 //! - редиректы выполняются только в пределах того же origin;
 //! - размер тела ответа ограничен `max_response_bytes`, ошибки — [`ERROR_BODY_LIMIT`];
 //! - при 429 и исчерпании квоты запрос повторяется с учётом `Retry-After`, при
@@ -60,6 +63,9 @@ pub const GAMES_CONFIGURATION: &str = "gamesConfiguration";
 pub const GAMES_MANAGEMENT: &str = "gamesManagement";
 /// Сервис Play Custom App Publishing API (частные приложения для организаций).
 pub const PLAYCUSTOMAPP: &str = "playcustomapp";
+/// Сервис Firebase App Distribution API (тестовые сборки мимо Google Play). Его токены —
+/// с областью `cloud-platform`, отдельным источником ([`ClientConfig::service_tokens`]).
+pub const FIREBASE_APP_DISTRIBUTION: &str = "firebaseappdistribution";
 /// Облачное хранилище (JSON API): отчёты Play Console в бакете `pubsite_prod_…`.
 pub const STORAGE: &str = "storage";
 
@@ -78,6 +84,10 @@ pub const BUILTIN_SERVICES: &[(&str, &str)] = &[
     ),
     (GAMES_MANAGEMENT, "https://gamesmanagement.googleapis.com/"),
     (PLAYCUSTOMAPP, "https://playcustomapp.googleapis.com/"),
+    (
+        FIREBASE_APP_DISTRIBUTION,
+        "https://firebaseappdistribution.googleapis.com/",
+    ),
     (STORAGE, "https://storage.googleapis.com/"),
 ];
 
@@ -246,9 +256,14 @@ impl ServiceHosts {
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     pub services: ServiceHosts,
-    /// Источник токенов. `None` — учётных данных нет: [`ApiClient::execute`] возвращает
-    /// [`ApiError::MissingCredentials`] и ничего не отправляет.
+    /// Общий источник токенов. `None` — учётных данных нет: [`ApiClient::execute`]
+    /// возвращает [`ApiError::MissingCredentials`] и ничего не отправляет.
     pub tokens: Option<Arc<dyn TokenSource>>,
+    /// Источники токенов отдельных сервисов (slug сервиса → источник), важнее общего:
+    /// у сервиса с другими областями OAuth (Firebase App Distribution — `cloud-platform`)
+    /// свой источник, чтобы токены остальных API этих областей не получали. Сервис без
+    /// записи пользуется [`Self::tokens`].
+    pub service_tokens: BTreeMap<String, Arc<dyn TokenSource>>,
     /// Таймаут одной попытки, включая чтение тела (и запись в `save_to`).
     pub timeout: Duration,
     /// Максимальный размер тела ответа в байтах. Больший ответ — [`ApiError::ResponseTooLarge`].
@@ -263,10 +278,23 @@ impl ClientConfig {
         Ok(Self {
             services: ServiceHosts::defaults()?,
             tokens,
+            service_tokens: BTreeMap::new(),
             timeout: DEFAULT_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             retry: RetryPolicy::default(),
         })
+    }
+
+    /// Источник токенов сервиса `service`: свой ([`Self::service_tokens`]) или общий.
+    pub fn tokens_for(&self, service: &str) -> Option<&Arc<dyn TokenSource>> {
+        self.service_tokens.get(service).or(self.tokens.as_ref())
+    }
+
+    /// Убирает все источники токенов (общий и сервисов): запросы завершаются
+    /// [`ApiError::MissingCredentials`], ничего не отправляя.
+    pub fn clear_tokens(&mut self) {
+        self.tokens = None;
+        self.service_tokens.clear();
     }
 }
 
@@ -615,13 +643,28 @@ impl ApiClient {
             .connect_timeout(CONNECT_TIMEOUT.min(config.timeout))
             .redirect(policy)
             .build()
-            .map_err(|e| ApiError::InvalidConfig(describe_reqwest_error(&e)))?;
+            .map_err(|e| ApiError::InvalidConfig(describe_client_error(&e)))?;
 
         Ok(Self { config, http })
     }
 
     pub fn config(&self) -> &ClientConfig {
         &self.config
+    }
+
+    /// Копия клиента с другим источником токенов для всех сервисов: HTTP-клиент (пул
+    /// соединений, таймауты, политика редиректов) общий. HTTP-режим сервера так подставляет
+    /// access token, который прислал клиент MCP, на время одного запроса. Источники
+    /// отдельных сервисов ([`ClientConfig::service_tokens`]) убираются: запрос клиента не
+    /// должен уйти с учётными данными сервера ни в один сервис.
+    pub fn with_tokens(&self, tokens: Arc<dyn TokenSource>) -> Self {
+        let mut config = self.config.clone();
+        config.service_tokens.clear();
+        config.tokens = Some(tokens);
+        Self {
+            config,
+            http: self.http.clone(),
+        }
     }
 
     /// Заменяет токены клиента (текущий и недавние) и секреты по виду в тексте на `***`.
@@ -644,7 +687,7 @@ impl ApiClient {
         request: ApiRequest,
         max_response_bytes: usize,
     ) -> Result<ApiResponse, ApiError> {
-        let Some(tokens) = &self.config.tokens else {
+        let Some(tokens) = self.config.tokens_for(&request.service) else {
             return Err(ApiError::MissingCredentials);
         };
         let url = self.build_url(&request.service, &request.path, &request.query)?;
@@ -903,9 +946,15 @@ impl ApiClient {
         truncate(&self.redact(text), ERROR_TEXT_LIMIT)
     }
 
-    /// Защита в глубину: если сервер вдруг отразил токен в тексте, вырезаем его.
+    /// Защита в глубину: если сервер вдруг отразил токен в тексте, вырезаем его. Токены
+    /// всех источников (общего и сервисов): текст одного сервиса мог отразить любой.
     fn redact(&self, mut text: String) -> String {
-        if let Some(tokens) = &self.config.tokens {
+        let sources = self
+            .config
+            .tokens
+            .iter()
+            .chain(self.config.service_tokens.values());
+        for tokens in sources {
             for token in tokens.known_tokens() {
                 let token = token.expose();
                 if !token.is_empty() && text.contains(token) {
@@ -1325,6 +1374,21 @@ fn looks_binary(bytes: &[u8]) -> bool {
 
 fn io_error(action: &str, path: &Path, err: &std::io::Error) -> ApiError {
     ApiError::Io(format!("{action} `{}`: {err}", path.display()))
+}
+
+/// Описание ошибки создания HTTPS-клиента. Без корневых сертификатов системы (чистые
+/// образы Debian slim) rustls-native-certs не создаёт клиент: подсказываем, что поставить.
+pub(crate) fn describe_client_error(err: &reqwest::Error) -> String {
+    let mut text = format!(
+        "cannot create the HTTPS client: {}",
+        describe_reqwest_error(err)
+    );
+    if text.contains("CA certificates") {
+        text.push_str(
+            ". Install the system root certificates (the ca-certificates package) and try again",
+        );
+    }
+    text
 }
 
 /// Безопасное описание ошибки reqwest: без URL (там может быть query) и с причинами.

@@ -29,6 +29,7 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+use play_console_api::TokenSource;
 use play_console_api::executor::upload::{UploadOptions, UploadProtocol, UploadRequest};
 use play_console_api::executor::{
     ApiClient, ApiRequest, ApiResponse, DEFAULT_MAX_DOWNLOAD_BYTES, ResponseBody,
@@ -44,7 +45,6 @@ use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Map, Value, json};
 
-use crate::ServerOptions;
 use crate::composite::{Context, ProfileInfo, SecretVault};
 use crate::error::ToolError;
 use crate::files::FilePolicy;
@@ -55,6 +55,7 @@ use crate::request::{OperationCall, build_call};
 use crate::response::{PAGINATION, failure, pagination, response_text, success, wrap};
 use crate::routes::RouteMatch;
 use crate::validate::check_arguments;
+use crate::{HttpMode, ServerOptions};
 use crate::{api_request, api_search, dynamic_toolsets, prompts};
 
 /// Имя сервера в `initialize`.
@@ -177,6 +178,31 @@ impl PlayConsoleServer {
             }),
             session: Arc::new(Session::new(registry)),
         })
+    }
+
+    /// Копия сервера, которая обращается к API с другим источником токенов: реестр,
+    /// настройки, политика файлов и инструкции те же, сессия своя. HTTP-режим так обслуживает
+    /// запрос с access token Google, присланным клиентом: копия живёт только в этом запросе,
+    /// и токен нигде больше не остаётся.
+    pub fn with_api_tokens(&self, tokens: Arc<dyn TokenSource>) -> Self {
+        let context = &self.inner.context;
+        let context = Arc::new(Context {
+            api: Arc::new(context.api.with_tokens(tokens)),
+            external: Arc::clone(&context.external),
+            files: Arc::clone(&context.files),
+            vault: Arc::clone(&context.vault),
+            profile: context.profile.clone(),
+            access: context.access,
+        });
+        Self {
+            inner: Arc::new(Inner {
+                context,
+                options: self.inner.options.clone(),
+                files: self.inner.files.clone(),
+                instructions: self.inner.instructions.clone(),
+            }),
+            session: Arc::new(Session::new(self.registry())),
+        }
     }
 
     /// Текущий реестр инструментов сессии (снимок).
@@ -787,37 +813,22 @@ pub fn server_instructions(
     registry: &ToolRegistry,
     files: &FilePolicy,
 ) -> String {
-    let access = match options.max_access {
-        AccessLevel::Read => {
-            "This server is read-only: only tools that read data are available. Tools that \
-             change data (opening and changing edits, products, subscriptions, users) are \
-             enabled when the user starts the server with --allow-write, and tools that \
-             publish to users, affect money or delete data (committing an edit, refunds, \
-             price changes, replies to reviews) with --allow-destructive. If a task needs \
-             them, ask the user instead of looking for workarounds."
-        }
-        AccessLevel::Write => {
-            "This server can read and change data, but not publish, delete or affect money: \
-             committing an edit, rollouts outside edits, refunds and cancellations, prices and \
-             activation of products, users and permissions, public replies to reviews and \
-             deleting need the user to start the server with --allow-destructive. Changes \
-             inside an open edit stay invisible to users until it is committed."
-        }
-        AccessLevel::Destructive => {
-            "This server can read, change, publish and delete data. Committing an edit \
-             publishes its changes to real users, refunds and cancellations affect money, and \
-             deleting is irreversible: confirm such calls with the user unless they explicitly \
-             asked for them."
-        }
-    };
+    let access = access_text(options.max_access, options.http.is_some());
     let profile = options.profile.as_deref().unwrap_or("<profile>");
-    let account = match options.profile.as_deref() {
-        Some(name) => format!(
+    let account = match (options.http, options.profile.as_deref()) {
+        (Some(mode), _) if mode.client_google_token => "This server runs remotely over HTTP. \
+             Google API calls use the Google access token that the user's MCP client sends \
+             with every request; the server does not store it."
+            .to_owned(),
+        (Some(_), _) => "This server runs remotely over HTTP and works as one Google Cloud \
+                         service account, set up by the server operator."
+            .to_owned(),
+        (None, Some(name)) => format!(
             "This server works as one Google Cloud service account: the profile `{name}`. For \
              another developer account the user starts another server with another profile."
         ),
-        None => "This server works as one Google Cloud service account (the key of its \
-                 profile)."
+        (None, None) => "This server works as one Google Cloud service account (the key of \
+                         its profile)."
             .to_owned(),
     };
     let packages = if options.packages.is_empty() {
@@ -852,7 +863,25 @@ pub fn server_instructions(
              level) are not registered, and calling them explains which flag enables them."
         )
     };
-    let files_line = if files.is_disabled() {
+    let files_line = if options.http.is_some() {
+        if files.is_disabled() {
+            "- Local files: this server runs remotely over HTTP and has no file directory, so \
+             tools that read or write files (uploads, downloads, listing export and import) are \
+             not registered."
+                .to_owned()
+        } else {
+            format!(
+                "- Local files: this server runs remotely over HTTP. File arguments (`file` of \
+                 upload tools, `save_to` of downloads, `body_file` and `save_to` of \
+                 `api_request`, and the files and directories of composite tools) are paths on \
+                 the server, not on the user's machine, inside: {roots}. Other paths are \
+                 rejected; the server operator copies files in and out of these directories. \
+                 Downloads never overwrite existing files. Large content (APKs, reports) is \
+                 never returned in responses: it is saved to `save_to` on the server.",
+                roots = files.describe_roots(),
+            )
+        }
+    } else if files.is_disabled() {
         "- Local files: local files are disabled on this server, so tools that read or write \
          files (uploads, downloads, listing export and import) are not registered."
             .to_owned()
@@ -892,7 +921,8 @@ pub fn server_instructions(
     format!(
         "Google Play Console MCP server ({level} access). Every operation tool calls one Google \
          Play API operation (Google Play Android Developer API, Play Developer Reporting API, \
-         Play Games Services, Play Custom App Publishing) and returns its JSON response. \
+         Play Games Services, Play Custom App Publishing, Firebase App Distribution) and \
+         returns its JSON response. \
          {account} {toolsets}\n\
          \n\
          - Access: {access}\n\
@@ -912,6 +942,12 @@ pub fn server_instructions(
          one edit per task and commit or delete it when done. Edits also expire after a period \
          of inactivity. Pass `changesNotSentForReview` to `commit_edit` only as the user asks: \
          it keeps the changes from being sent for review automatically.\n\
+         - Firebase App Distribution (toolset `firebase-distribution`): test builds for \
+         testers outside Google Play, in a Firebase project. Apps are addressed by the Firebase \
+         app ID (`1:1234567890:android:0a1b2c3d4e5f67890`), not by the package name: resource \
+         names look like `projects/1234567890/apps/1:1234567890:android:0a1b2c3d4e5f67890`. \
+         `firebase_release_upload` uploads an APK or AAB and creates the release; \
+         distributing it emails the testers, so it needs the destructive level.\n\
          - Finding operations: `api_search` searches all Google Play API operations by words \
          in English or Russian (names, summaries, paths), including tools not enabled here and \
          operations without a tool, and tells which flag or toolset enables them. Use it when \
@@ -955,13 +991,9 @@ pub fn server_instructions(
          APK downloads take `save_to`. Upload session URLs and signed download links are never \
          shown.\n\
          {files_line}\n\
-         - Secrets: the service account key (a Google Cloud JSON key) is stored in the system \
-         keychain and used only by the server to get short-lived access tokens; it is never \
-         passed in tool arguments. Never ask the user to paste key files, private keys, \
-         tokens or passwords into the conversation, and never write them to files, commits or \
-         messages. If the API rejects the key (HTTP 401), ask the user to run \
-         `play-console-mcp auth login --profile {profile} --key-file <key.json>` themselves. \
-         Values that look like credentials are replaced with \"[redacted]\" in every response, \
+         - Secrets: {key_text} Never ask the user to paste key files, private keys, tokens \
+         or passwords into the conversation, and never write them to files, commits or \
+         messages. {rejected} Values that look like credentials are replaced with \"[redacted]\" in every response, \
          including errors, and a `note` says when that happened: private keys (PEM) and \
          service account keys, access and refresh tokens, client secrets, API keys, \
          authorization headers, signed URLs (Cloud Storage links with a signature) and \
@@ -970,7 +1002,94 @@ pub fn server_instructions(
          - Personal data: reviews, orders and purchases contain data of real users; use it \
          only for the task at hand.",
         level = access_name(options.max_access),
+        key_text = key_text(options.http),
+        rejected = rejected_text(options.http, profile),
     )
+}
+
+/// Уровень доступа для инструкций. В HTTP-режиме уровень задаёт токен доступа клиента
+/// (оператор сервера), а не флаги, которые пользователь передаёт при запуске.
+fn access_text(level: AccessLevel, http: bool) -> &'static str {
+    match (level, http) {
+        (AccessLevel::Read, false) => {
+            "This server is read-only: only tools that read data are available. Tools that \
+             change data (opening and changing edits, products, subscriptions, users) are \
+             enabled when the user starts the server with --allow-write, and tools that \
+             publish to users, affect money or delete data (committing an edit, refunds, \
+             price changes, replies to reviews) with --allow-destructive. If a task needs \
+             them, ask the user instead of looking for workarounds."
+        }
+        (AccessLevel::Read, true) => {
+            "This server is read-only for this access token: only tools that read data are \
+             available. Tools that change data (opening and changing edits, products, \
+             subscriptions, users) and tools that publish to users, affect money or delete \
+             data (committing an edit, refunds, price changes, replies to reviews) need an \
+             access token with a higher access level from the server operator. If a task \
+             needs them, ask the user instead of looking for workarounds."
+        }
+        (AccessLevel::Write, false) => {
+            "This server can read and change data, but not publish, delete or affect money: \
+             committing an edit, rollouts outside edits, refunds and cancellations, prices and \
+             activation of products, users and permissions, public replies to reviews and \
+             deleting need the user to start the server with --allow-destructive. Changes \
+             inside an open edit stay invisible to users until it is committed."
+        }
+        (AccessLevel::Write, true) => {
+            "This server can read and change data with this access token, but not publish, \
+             delete or affect money: committing an edit, rollouts outside edits, refunds and \
+             cancellations, prices and activation of products, users and permissions, public \
+             replies to reviews and deleting need an access token with the destructive level \
+             from the server operator. Changes inside an open edit stay invisible to users \
+             until it is committed."
+        }
+        (AccessLevel::Destructive, _) => {
+            "This server can read, change, publish and delete data. Committing an edit \
+             publishes its changes to real users, refunds and cancellations affect money, and \
+             deleting is irreversible: confirm such calls with the user unless they explicitly \
+             asked for them."
+        }
+    }
+}
+
+/// Где ключ сервисного аккаунта (или откуда access token) — для строки о секретах.
+fn key_text(http: Option<HttpMode>) -> &'static str {
+    match http {
+        None => {
+            "the credentials of the profile (a Google Cloud service account key in the system \
+             keychain, gcloud impersonation of a service account without any key, or the \
+             user's own Google sign-in through their OAuth client, kept in the system keychain) \
+             are used only by the server to get short-lived access tokens; they are never passed \
+             in tool arguments."
+        }
+        Some(mode) if mode.client_google_token => {
+            "the Google access token comes from the user's MCP client configuration and is \
+             used only for the current request; it is never passed in tool arguments."
+        }
+        Some(_) => {
+            "the service account key (a Google Cloud JSON key) is kept on the server and used \
+             only by the server to get short-lived access tokens; it is never passed in tool \
+             arguments and never leaves the server."
+        }
+    }
+}
+
+/// Что делать, если API отверг ключ или токен (HTTP 401).
+fn rejected_text(http: Option<HttpMode>, profile: &str) -> String {
+    match http {
+        None => format!(
+            "If getting a token fails or the API rejects it (HTTP 401), ask the user to check \
+             the profile with `play-console-mcp auth status --profile {profile} --check` and to \
+             sign in again with `play-console-mcp auth login --profile {profile}` themselves."
+        ),
+        Some(mode) if mode.client_google_token => {
+            "If the API rejects the Google access token (HTTP 401), it has probably expired: \
+             ask the user to put a fresh one into their MCP client configuration."
+                .to_owned()
+        }
+        Some(_) => "If the API rejects the key (HTTP 401), ask the user to have the server \
+                    operator check the service account key of the server."
+            .to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -984,6 +1103,42 @@ mod tests {
     fn instructions_with(options: &ServerOptions, files: &FilePolicy) -> String {
         let registry = ToolRegistry::new(options).unwrap();
         server_instructions(options, &registry, files)
+    }
+
+    #[test]
+    fn instructions_for_http_mode() {
+        let http = |level, client_google_token, files: &FilePolicy| {
+            let options = ServerOptions {
+                max_access: level,
+                profile: Some("ci".into()),
+                http: Some(HttpMode {
+                    client_google_token,
+                }),
+                ..ServerOptions::default()
+            };
+            instructions_with(&options, files)
+        };
+        let disabled = FilePolicy::disabled();
+        let read = http(AccessLevel::Read, false, &disabled);
+        assert!(read.contains("runs remotely over HTTP"), "{read}");
+        assert!(read.contains("server operator"), "{read}");
+        assert!(read.contains("kept on the server"), "{read}");
+        assert!(read.contains("has no file directory"), "{read}");
+        // Флаги запуска и команды CLI к пользователю HTTP-сервера не относятся.
+        assert!(!read.contains("--allow-write"), "{read}");
+        assert!(!read.contains("auth login"), "{read}");
+        assert!(!read.contains("system keychain"), "{read}");
+        let write = http(AccessLevel::Write, false, &disabled);
+        assert!(write.contains("destructive level"), "{write}");
+        assert!(!write.contains("--allow-destructive"), "{write}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = FilePolicy::new(&[dir.path().to_path_buf()]).unwrap();
+        let own = http(AccessLevel::Read, true, &files);
+        assert!(own.contains("Google access token that the user's"), "{own}");
+        assert!(own.contains("probably expired"), "{own}");
+        assert!(own.contains("paths on the server"), "{own}");
+        assert!(!own.contains("--allow-path"), "{own}");
     }
 
     #[test]
@@ -1042,7 +1197,10 @@ mod tests {
             &ServerOptions::default(),
             &FilePolicy::new(std::slice::from_ref(&root)).unwrap(),
         );
-        assert!(roots.contains(&root.display().to_string()), "{roots}");
+        // На Windows canonicalize даёт verbatim-путь, а инструкции показывают его без префикса.
+        let root = root.display().to_string();
+        let shown = root.strip_prefix(r"\\?\").unwrap_or(&root);
+        assert!(roots.contains(shown), "{roots}");
     }
 
     #[test]
