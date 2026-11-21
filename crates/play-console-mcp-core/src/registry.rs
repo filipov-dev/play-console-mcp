@@ -145,12 +145,11 @@ impl ToolRegistry {
                     tool.name.clone(),
                     format!(
                         "custom tool `{}` is disabled: it {} data in Google Play and the server \
-                         runs with {} access. Ask the user to restart the server with {} if \
-                         this is intended",
+                         runs with {} access. Ask the user to {} if this is intended",
                         tool.name,
                         access_verb(op.access),
                         access_name(options.max_access),
-                        access_flag(op.access),
+                        access_hint(op.access),
                     ),
                 );
             }
@@ -351,11 +350,10 @@ impl ToolRegistry {
         if !self.max_access.allows(access) {
             return Some(format!(
                 "tool `{name}` is disabled: it {} data in Google Play and the server runs with \
-                 {} access. Ask the user to restart the server with {} if this change is \
-                 intended",
+                 {} access. Ask the user to {} if this change is intended",
                 access_verb(access),
                 access_name(self.max_access),
-                access_flag(access),
+                access_hint(access),
             ));
         }
         if !self.toolset_enabled(toolset) {
@@ -650,13 +648,21 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Флаг сервера, который включает уровень доступа `access`.
-pub fn access_flag(access: AccessLevel) -> &'static str {
-    match access {
-        AccessLevel::Read => "no extra flag",
+/// Что пользователь делает, чтобы включить уровень `access`: права — настройка профиля
+/// (флаги регистрации их не расширяют), на macOS повышение ещё и одобряется Touch ID.
+/// Фраза продолжает «Ask the user to …». В HTTP-режиме права задаёт оператор флагами
+/// сервера и файлом токенов, поэтому подсказка называет и флаг.
+pub fn access_hint(access: AccessLevel) -> String {
+    let flag = match access {
+        AccessLevel::Read => return "keep the read-only access".to_owned(),
         AccessLevel::Write => "--allow-write",
         AccessLevel::Destructive => "--allow-destructive",
-    }
+    };
+    format!(
+        "allow `{}` access for the server's profile with `play-console-mcp ui` and restart the \
+         MCP client (a server in HTTP mode needs `{flag}` and a token with this access)",
+        access_name(access)
+    )
 }
 
 #[cfg(test)]
@@ -822,9 +828,9 @@ mod tests {
     fn unavailable_reasons_name_the_flag() {
         let read = ToolRegistry::new(&options(AccessLevel::Read, all())).unwrap();
         let reason = read.unavailable_reason("create_edit").unwrap();
-        assert!(reason.contains("--allow-write"), "{reason}");
+        assert!(reason.contains("`write` access"), "{reason}");
         let reason = read.unavailable_reason("commit_edit").unwrap();
-        assert!(reason.contains("--allow-destructive"), "{reason}");
+        assert!(reason.contains("`destructive` access"), "{reason}");
         assert!(read.unavailable_reason("list_reviews").is_none());
         assert!(read.unavailable_reason("no_such_tool").is_none());
 
@@ -922,7 +928,7 @@ mod tests {
         assert!(
             read.unavailable_reason("test_write")
                 .unwrap()
-                .contains("--allow-write")
+                .contains("`write` access")
         );
 
         let no_files = ToolRegistry::new(&ServerOptions {

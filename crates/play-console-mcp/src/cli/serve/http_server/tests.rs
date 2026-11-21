@@ -454,7 +454,8 @@ async fn token_settings_choose_access_and_toolsets() {
     assert!(writer.contains(&"create_edit".to_owned()), "{writer:?}");
     assert!(reader.contains(&"list_reviews".to_owned()), "{reader:?}");
     assert!(!writer.contains(&"list_reviews".to_owned()), "{writer:?}");
-    // Закоммитить edit (destructive) не может никто: сервер запущен с --allow-write.
+    // Закоммитить edit (destructive) не может никто: сервер запущен с --allow-write,
+    // и подсказка называет флаг HTTP-режима.
     assert!(!writer.contains(&"commit_edit".to_owned()));
     let message = server
         .rpc("writer", &call("commit_edit", json!({})))

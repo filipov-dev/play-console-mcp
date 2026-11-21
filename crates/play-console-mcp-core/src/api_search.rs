@@ -30,7 +30,7 @@ use crate::api_request::API_REQUEST_TOOL;
 use crate::composite::CompositeTool;
 use crate::error::ToolError;
 use crate::registry::{
-    ToolRegistry, access_flag, access_name, annotations, composite_tool, operation_tool,
+    ToolRegistry, access_hint, access_name, annotations, composite_tool, operation_tool,
 };
 use crate::request::kind;
 
@@ -599,9 +599,9 @@ fn describe_entry(entry: &Entry, registry: &ToolRegistry) -> Value {
             }
             if !registry.max_access().allows(op.access) {
                 status.push_str(&format!(
-                    ". It needs {} access: ask the user to restart the server with {}",
+                    ". It needs {} access: ask the user to {}",
                     access_name(op.access),
-                    access_flag(op.access)
+                    access_hint(op.access)
                 ));
             }
             json!({
@@ -797,7 +797,7 @@ mod tests {
         let registry = registry(AccessLevel::Read, Some(&["apps", "releases"]));
         let result = run(&registry, json!({"query": "create edit"}));
         let status = entry(&result, "create_edit")["status"].as_str().unwrap();
-        assert!(status.contains("--allow-write"), "{status}");
+        assert!(status.contains("`write` access"), "{status}");
         assert!(status.contains("same access level"), "{status}");
 
         let result = run(&registry, json!({"query": "list subscriptions"}));
@@ -816,7 +816,7 @@ mod tests {
         let status = entry(&result, "upload_edit_bundle")["status"]
             .as_str()
             .unwrap();
-        assert!(status.contains("--allow-write"), "{status}");
+        assert!(status.contains("`write` access"), "{status}");
         let result = run(&registry, json!({"query": "bundle upload", "limit": 50}));
         let composite = entry(&result, "bundle_upload");
         assert_eq!(composite["kind"], "composite");
@@ -824,14 +824,17 @@ mod tests {
             composite["status"]
                 .as_str()
                 .unwrap()
-                .contains("--allow-write")
+                .contains("`write` access")
         );
         let result = run(&registry, json!({"query": "app overview"}));
         assert_eq!(entry(&result, "app_overview")["status"], "available");
         let result = run(&registry, json!({"tool_name": "release_manage"}));
         assert!(result["input_schema"]["properties"].is_object(), "{result}");
         assert!(
-            result["status"].as_str().unwrap().contains("--allow-write"),
+            result["status"]
+                .as_str()
+                .unwrap()
+                .contains("`write` access"),
             "{result}"
         );
 
@@ -850,7 +853,7 @@ mod tests {
         assert!(
             status.contains("api_request")
                 && status.contains("Better:")
-                && status.contains("--allow-destructive"),
+                && status.contains("`destructive` access"),
             "{status}"
         );
 
@@ -869,7 +872,12 @@ mod tests {
     fn describes_one_tool_and_filters_by_toolset() {
         let registry = registry(AccessLevel::Read, None);
         let result = run(&registry, json!({"tool_name": "update_edit_track"}));
-        assert!(result["status"].as_str().unwrap().contains("--allow-write"));
+        assert!(
+            result["status"]
+                .as_str()
+                .unwrap()
+                .contains("`write` access")
+        );
         assert!(result["input_schema"]["properties"].get("body").is_some());
         assert_eq!(result["method"], "PUT");
         assert_eq!(result["service"], "androidpublisher");

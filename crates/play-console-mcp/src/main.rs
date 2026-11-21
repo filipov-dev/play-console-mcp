@@ -1,8 +1,9 @@
 //! Бинарник `play-console-mcp`: CLI и stdio-транспорт MCP-сервера Google Play Console.
 //!
 //! Подкоманды: `auth` (ключи сервисных аккаунтов и профили), `key exec` (ключ профиля
-//! временным файлом для внешних инструментов), `serve` (stdio-транспорт MCP), `tools` и
-//! `toolsets` (список инструментов и наборов). Новые команды — новым вариантом [`Command`].
+//! временным файлом для внешних инструментов), `serve` (stdio-транспорт MCP), `call`
+//! (вызов инструментов из консоли), `ui` (TUI профилей), `tools` и `toolsets` (список
+//! инструментов и наборов). Новые команды — новым вариантом [`Command`].
 
 mod browser;
 mod cli;
@@ -38,19 +39,26 @@ enum Command {
     /// Manage the Google Cloud service account keys of the profiles.
     #[command(subcommand)]
     Auth(AuthCommand),
+    /// Call a tool of the server from the console, with the access of the profile; without
+    /// a tool, list the tools.
+    Call(cli::call::CallCommand),
     /// Pass the service account key of a profile to other tools (fastlane, gcloud).
     #[command(subcommand)]
     Key(KeyCommand),
     /// Register the MCP server in Claude Code or Codex (stores the service account key in
     /// the system keychain first if the profile has no working key).
     Connect(cli::connect::ConnectArgs),
-    /// Run the MCP server over stdio (stdout carries only the MCP protocol).
+    /// Run the MCP server over stdio with the access of the profile, read-only by default
+    /// (stdout carries only the MCP protocol).
     Serve(ServeArgs),
     /// List the tools the server registers.
     #[command(subcommand)]
     Tools(ToolsCommand),
     /// List the toolsets and the number of tools in each by access level.
     Toolsets(ToolsetsArgs),
+    /// Interactive view of the profiles: settings, access and its approval, registrations
+    /// in MCP clients, what the account can see in Play Console, and the tools.
+    Ui(cli::tui::UiArgs),
     /// Internal: evaluate one `jq` filter for `serve` (JSON on stdin and stdout).
     #[command(name = "jq-worker", hide = true)]
     JqWorker,
@@ -62,6 +70,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             cli::auth::run(command).await?;
             Ok(ExitCode::SUCCESS)
         }
+        // Код завершения `call` — 1, если инструмент вернул ошибку.
+        Command::Call(args) => cli::call::run(args).await,
         Command::Key(command) => cli::key::run(command).await,
         Command::Connect(args) => cli::connect::run(args).await.map(|()| ExitCode::SUCCESS),
         Command::Serve(args) => {
@@ -76,6 +86,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             cli::toolsets::run(args)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Ui(args) => cli::tui::run(args).await.map(|()| ExitCode::SUCCESS),
         Command::JqWorker => {
             cli::jq_worker::run()?;
             Ok(ExitCode::SUCCESS)

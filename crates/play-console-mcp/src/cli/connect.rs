@@ -2,9 +2,11 @@
 //!
 //! Сценарий: ключ профиля (сохранённый рабочий ключ используется как есть; иначе — путь к
 //! JSON-ключу или пошаговый мастер [`crate::guide`] со страницами Google Cloud и Play
-//! Console в браузере, проверка, ключ в системное хранилище) → настройки доступа в
-//! `profiles.toml` → запись сервера в конфигурацию клиента после подтверждения → в конце,
-//! один раз, предложение удалить исходный файл ключа.
+//! Console в браузере, проверка, ключ в системное хранилище) → настройки в `profiles.toml`
+//! (права — только если заданы флаги доступа или `--allow-path`; на macOS повышение прав
+//! одобряется Touch ID или паролем) → запись сервера в конфигурацию клиента после
+//! подтверждения, без флагов доступа → в конце, один раз, предложение удалить исходный файл
+//! ключа.
 //!
 //! `--silent` — тихий режим: ни вопросов, ни браузера, ни вывода, кроме ошибок; запись в
 //! клиент — как с `--yes` (чужую запись без `--force` не заменяет).
@@ -21,6 +23,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::Args;
+use mcp_kit::approval::{self, ApprovalStore, Presence};
+use mcp_kit::{AccessLevel, ProfileAccess};
 use play_console_api::ServiceAccountKey;
 use play_console_api::auth::{AuthError, KeyStore, KeyringStore};
 use play_console_api::spec::{find_toolset, toolsets};
@@ -29,7 +33,7 @@ use super::ProfileArg;
 use crate::browser::{BrowserDecision, BrowserEnv, decide};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
-    ClientKind, RegisterOptions, Registration, Scope, ServeFlags, ServerSpec, codex,
+    ClientKind, EXE_STEM, RegisterOptions, Registration, Scope, ServeFlags, ServerSpec, codex,
     default_server_name,
 };
 use crate::credentials::Credentials;
@@ -59,13 +63,17 @@ service account); no key is created or stored, the profile keeps only the servic
 address and the gcloud path. A profile signed in with your own Google account (`auth login \
 --oauth-client`) is reused as well when its sign-in works.
 
-The client config gets only the command `play-console-mcp serve --profile <profile> ...` with \
-the access flags; never the key or tokens. The access settings are also saved in the profile.
+The client config gets only the command `play-console-mcp serve --profile <profile> ...` \
+without access flags; never the key or tokens. The access is a setting of the profile: \
+--allow-write, --allow-destructive and --allow-path change it (without them the profile keeps \
+its access, read-only for a new profile), and `play-console-mcp ui` changes it later. On \
+macOS, raising the access asks for Touch ID or the macOS password; access that is not approved \
+does not take effect.
 
 By default the server is registered with --dynamic-toolsets: the agent starts with the search, \
 request and toolset tools and enables the toolsets it needs, which keeps the tool list of the \
 client short. --no-dynamic-toolsets lists every enabled tool at start instead. Either way the \
-access flags limit what the enabled toolsets register.
+access of the profile limits what the enabled toolsets register.
 
 One profile is one service account. The server name in the client is play-console for the \
 default profile and gplay-<profile> for others; it may not be longer than 17 characters, so \
@@ -111,11 +119,13 @@ pub struct ConnectArgs {
     /// Path to gcloud for --impersonate [default: gcloud found in PATH].
     #[arg(long, value_name = "PATH", requires = "impersonate")]
     pub gcloud: Option<PathBuf>,
-    /// Allow tools that create or modify data in Play Console.
+    /// Set the access of the profile to write: tools that create or modify data in Play
+    /// Console.
     #[arg(long)]
     pub allow_write: bool,
-    /// Allow tools with irreversible or user-visible effects: deletions, committing edits,
-    /// releases, prices and products, refunds (implies --allow-write).
+    /// Set the access of the profile to destructive: also tools with irreversible or
+    /// user-visible effects: deletions, committing edits, releases, prices and products,
+    /// refunds (implies --allow-write).
     #[arg(long)]
     pub allow_destructive: bool,
     /// Comma-separated toolsets to enable (passed to `serve --toolsets`). Default: the
@@ -126,9 +136,9 @@ pub struct ConnectArgs {
     /// start instead of being loaded by the agent on demand.
     #[arg(long)]
     pub no_dynamic_toolsets: bool,
-    /// Directory the server may read files from and write files to, besides the working and
-    /// temporary directories (passed to `serve --allow-path` as an absolute path; repeat for
-    /// several directories).
+    /// Set the extra directories of the profile: a directory the server may read files from
+    /// and write files to, besides the working and temporary directories (saved in the
+    /// profile as an absolute path and replacing its list; repeat for several directories).
     #[arg(long = "allow-path", value_name = "DIR")]
     pub allow_paths: Vec<PathBuf>,
     /// Do not ask for confirmation before changing the client config.
@@ -180,7 +190,10 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
     } else {
         &mut terminal
     };
+    let approvals = approval::platform_store(EXE_STEM);
+    let presence = approval::platform_presence();
     let mut env = ConnectEnv {
+        approval: approvals.as_deref().zip(presence.as_deref()),
         store: &KeyringStore,
         repo: &ProfileRepo::open_default()?,
         verifier: verifier.as_ref(),
@@ -196,6 +209,8 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
 
 /// Зависимости `connect`; в тестах подменяются хранилищем в памяти и временными каталогами.
 pub struct ConnectEnv<'a, V> {
+    /// Одобрение прав (macOS); `None` — платформа без одобрения.
+    pub approval: Option<(&'a dyn ApprovalStore, &'a dyn Presence)>,
     pub store: &'a dyn KeyStore,
     pub repo: &'a ProfileRepo,
     /// Проверка ключа; `None` — `--no-verify`.
@@ -233,10 +248,11 @@ fn normalize_toolsets(values: &[String]) -> anyhow::Result<Vec<String>> {
     Ok(result)
 }
 
-/// Каталоги `--allow-path`: абсолютные (клиент запускает сервер из другого каталога),
-/// существующие, без повторов. Путь не канонизируется, чтобы symlink остался symlink.
-fn normalize_allow_paths(values: &[PathBuf]) -> anyhow::Result<Vec<String>> {
-    let mut result: Vec<String> = Vec::new();
+/// Каталоги `--allow-path`: абсолютные (сервер запускается из другого каталога),
+/// существующие, без повторов. При сохранении в профиль mcp-kit разрешает в них
+/// символические ссылки.
+fn normalize_allow_paths(values: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut result: Vec<PathBuf> = Vec::new();
     for value in values {
         let absolute = std::path::absolute(value)
             .with_context(|| format!("cannot resolve --allow-path `{}`", value.display()))?;
@@ -246,26 +262,32 @@ fn normalize_allow_paths(values: &[PathBuf]) -> anyhow::Result<Vec<String>> {
                 absolute.display()
             );
         }
-        let text = absolute
-            .to_str()
-            .with_context(|| format!("--allow-path `{}` is not valid UTF-8", absolute.display()))?
-            .to_owned();
-        if !result.contains(&text) {
-            result.push(text);
+        if !result.contains(&absolute) {
+            result.push(absolute);
         }
     }
     Ok(result)
 }
 
-/// Уровень доступа для показа пользователю.
-fn access_level(flags: &ServeFlags) -> &'static str {
-    if flags.allow_destructive {
-        "read, write and destructive"
-    } else if flags.allow_write {
-        "read and write"
-    } else {
-        "read-only"
+/// Права, которые просят флаги `connect`: `None` — флагов нет, права профиля не меняются.
+/// Без флага уровня остаётся уровень профиля, без `--allow-path` — его каталоги.
+fn requested_access(
+    args: &ConnectArgs,
+    allow_path: &[PathBuf],
+    current: &ProfileAccess,
+) -> Option<ProfileAccess> {
+    let level = AccessLevel::requested_by_flags(args.allow_write, args.allow_destructive);
+    if level.is_none() && allow_path.is_empty() {
+        return None;
     }
+    Some(ProfileAccess::new(
+        level.unwrap_or(current.level),
+        if allow_path.is_empty() {
+            current.allow_path.clone()
+        } else {
+            allow_path.to_vec()
+        },
+    ))
 }
 
 pub async fn connect<V: KeyVerifier>(
@@ -278,17 +300,16 @@ pub async fn connect<V: KeyVerifier>(
 
     // Всё, что можно проверить без вопросов, — до первого вопроса пользователю.
     let flags = ServeFlags {
-        allow_write: args.allow_write || args.allow_destructive,
-        allow_destructive: args.allow_destructive,
         toolsets: normalize_toolsets(&args.toolsets)?,
         dynamic_toolsets: !args.no_dynamic_toolsets,
-        allow_paths: normalize_allow_paths(&args.allow_paths)?,
     };
+    let allow_path = normalize_allow_paths(&args.allow_paths)?;
     let name = args
         .name
         .clone()
         .unwrap_or_else(|| default_server_name(profile));
     let spec = ServerSpec::new(&name, &env.exe, profile, &flags)?;
+    let approval = env.approval;
     let mut settings = env.repo.get(profile)?.unwrap_or_default();
     match client {
         ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
@@ -297,10 +318,14 @@ pub async fn connect<V: KeyVerifier>(
 
     let new_key_file = if args.dry_run {
         dry_run_key(env, args, profile, &settings).await?;
+        let current = settings.access();
+        let access = match requested_access(args, &allow_path, &current) {
+            Some(access) => format!("would get access `{}`", access.summary()),
+            None => format!("would keep access `{}`", current.summary()),
+        };
         env.ui.say(&format!(
-            "Profile `{profile}` in {} would get access {}, toolsets: {}.",
+            "Profile `{profile}` in {} {access}, toolsets: {}.",
             env.repo.path().display(),
-            access_level(&flags),
             if flags.toolsets.is_empty() {
                 "the default set".to_owned()
             } else {
@@ -312,8 +337,9 @@ pub async fn connect<V: KeyVerifier>(
         let new_key_file = profile_key(env, args, profile, &mut settings).await?;
         let gcloud = settings.kind == ProfileKind::Gcloud;
         settings.client = Some(client.name().to_owned());
-        settings.allow_write = flags.allow_write;
-        settings.allow_destructive = flags.allow_destructive;
+        if let Some(access) = requested_access(args, &allow_path, &settings.access()) {
+            change_access(env.ui, approval, profile, &mut settings, &access);
+        }
         settings.toolsets = flags.toolsets.clone();
         settings.dynamic_toolsets = flags.dynamic_toolsets;
         env.repo.upsert(profile, settings)?;
@@ -363,6 +389,34 @@ pub async fn connect<V: KeyVerifier>(
         offer_to_delete_key_file(env.ui, &file);
     }
     Ok(())
+}
+
+/// Меняет права профиля. На macOS повышение сначала одобряется владельцем; отказ не
+/// останавливает `connect`: профиль сохраняет прежние права.
+fn change_access(
+    ui: &mut dyn Ui,
+    approval: Option<(&dyn ApprovalStore, &dyn Presence)>,
+    profile: &str,
+    settings: &mut ProfileSettings,
+    access: &ProfileAccess,
+) {
+    let before = settings.access();
+    let what = format!("{EXE_STEM} profile \"{profile}\"");
+    match approval::save_access_with(approval, profile, &what, access, |access| {
+        settings.set_access(access);
+        Ok(())
+    }) {
+        Ok(saved) if saved.prompted => ui.say(&format!(
+            "Access `{}` approved on this Mac.",
+            saved.access.summary()
+        )),
+        Ok(_) => {}
+        Err(err) => ui.say(&format!(
+            "The access was not changed: {err}. The profile keeps `{}` access; change it later \
+             with `play-console-mcp ui` (profile `{profile}`).",
+            before.summary()
+        )),
+    }
 }
 
 /// Сохранённый ключ профиля: `None`, если его нет или значение испорчено.
@@ -608,6 +662,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use mcp_kit::approval::testing::{FakePresence, MemoryStore as MemoryApprovals};
     use play_console_api::auth::MemoryStore;
     use serde_json::Value;
 
@@ -636,6 +691,8 @@ mod tests {
         ui: ScriptedUi,
         codex_home: PathBuf,
         browser: BrowserDecision,
+        /// Одобрение прав, как на macOS; `None` — как на Linux и Windows.
+        approval: Option<(MemoryApprovals, FakePresence)>,
     }
 
     impl Fixture {
@@ -652,6 +709,7 @@ mod tests {
                 ui: ScriptedUi::default(),
                 codex_home: dir.path().join("codex"),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
+                approval: None,
                 dir,
             }
         }
@@ -683,7 +741,12 @@ mod tests {
         }
 
         async fn connect(&mut self, args: &ConnectArgs) -> anyhow::Result<()> {
+            let approval = self
+                .approval
+                .as_ref()
+                .map(|(store, presence)| (store as &dyn ApprovalStore, presence as &dyn Presence));
             let mut env = ConnectEnv {
+                approval,
                 store: &self.store,
                 repo: &self.repo,
                 verifier: (!self.no_verify).then_some(&self.verifier),
@@ -826,12 +889,14 @@ mod tests {
         assert_eq!(settings.client.as_deref(), Some("codex"));
         assert!(settings.allow_write);
         assert!(!settings.allow_destructive);
+        // Каталог — в профиле, один раз, после разрешения ссылок.
+        assert_eq!(settings.allow_path, [builds.canonicalize().unwrap()]);
         assert_eq!(settings.toolsets, ["apps", "releases"]);
         assert!(settings.dynamic_toolsets);
 
         let config = fx.codex_config().unwrap();
         assert!(config.contains("[mcp_servers.play-console]"), "{config}");
-        let builds = builds.to_str().unwrap();
+        // Права профиля в регистрацию не попадают.
         assert!(
             has_args(
                 &config,
@@ -839,16 +904,14 @@ mod tests {
                     "serve",
                     "--profile",
                     "default",
-                    "--allow-write",
                     "--toolsets",
                     "apps,releases",
-                    "--dynamic-toolsets",
-                    "--allow-path",
-                    builds
+                    "--dynamic-toolsets"
                 ]
             ),
             "{config}"
         );
+        assert!(!config.contains("--allow"), "{config}");
         assert_eq!(fx.ui.questions.len(), 10, "{:?}", fx.ui.questions);
         assert!(fx.ui.questions[8].contains("Write the Codex config"));
         assert!(fx.ui.questions[9].contains("Delete the key file"));
@@ -892,14 +955,7 @@ mod tests {
         let config = fx.codex_config().unwrap();
         assert!(has_args(
             &config,
-            &[
-                "serve",
-                "--profile",
-                "default",
-                "--allow-write",
-                "--allow-destructive",
-                "--dynamic-toolsets"
-            ]
+            &["serve", "--profile", "default", "--dynamic-toolsets"]
         ));
 
         // Ещё раз без терминала и без --yes: без вопросов, конфиг не меняется.
@@ -1098,14 +1154,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_flag_combinations() {
-        let cases: [(bool, bool, &[&str]); 4] = [
-            (false, false, &[]),
-            (true, false, &["--allow-write"]),
-            (false, true, &["--allow-write", "--allow-destructive"]),
-            (true, true, &["--allow-write", "--allow-destructive"]),
-        ];
-        for (write, destructive, flags) in cases {
+    async fn access_flags_change_the_profile_not_the_registration() {
+        let cases = [(false, false), (true, false), (false, true), (true, true)];
+        for (write, destructive) in cases {
             let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
             let mut args = args(ClientKind::Codex);
             args.allow_write = write;
@@ -1117,12 +1168,69 @@ mod tests {
             assert_eq!(settings.allow_write, write || destructive);
             assert_eq!(settings.allow_destructive, destructive);
 
-            let mut expected = vec!["serve", "--profile", "default"];
-            expected.extend_from_slice(flags);
-            expected.push("--dynamic-toolsets");
             let config = fx.codex_config().unwrap();
-            assert!(has_args(&config, &expected), "{config}");
+            assert!(
+                has_args(
+                    &config,
+                    &["serve", "--profile", "default", "--dynamic-toolsets"]
+                ),
+                "{config}"
+            );
         }
+
+        // Без флагов права профиля не меняются, --allow-path заменяет только каталоги.
+        let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
+        let mut settings = fx.settings(DEFAULT_PROFILE);
+        settings.allow_write = true;
+        fx.repo.upsert(DEFAULT_PROFILE, settings).unwrap();
+        let mut args = args(ClientKind::Codex);
+        args.yes = true;
+        fx.connect(&args).await.unwrap();
+        assert!(fx.settings(DEFAULT_PROFILE).allow_write);
+        let files = fx.dir.path().join("files");
+        fs::create_dir(&files).unwrap();
+        args.allow_paths = vec![files.clone()];
+        fx.connect(&args).await.unwrap();
+        let settings = fx.settings(DEFAULT_PROFILE);
+        assert!(settings.allow_write && !settings.allow_destructive);
+        assert_eq!(settings.allow_path, [files.canonicalize().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn raising_access_needs_approval_on_macos() {
+        let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
+        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(false)));
+        let mut args = args(ClientKind::Codex);
+        args.allow_destructive = true;
+        args.yes = true;
+        fx.connect(&args).await.unwrap();
+        // Отказ: права прежние, но профиль и регистрация сохранены.
+        let settings = fx.settings(DEFAULT_PROFILE);
+        assert!(!settings.allow_write && !settings.allow_destructive);
+        let text = fx.ui.text();
+        assert!(text.contains("The access was not changed"), "{text}");
+        assert!(
+            text.contains("`play-console-mcp ui` (profile `default`)"),
+            "{text}"
+        );
+        assert!(fx.codex_config().is_some());
+
+        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(true)));
+        fx.ui = ScriptedUi::default();
+        fx.connect(&args).await.unwrap();
+        let settings = fx.settings(DEFAULT_PROFILE);
+        assert!(settings.allow_destructive);
+        let (approvals, presence) = fx.approval.as_ref().unwrap();
+        assert_eq!(presence.asked.get(), 1);
+        assert_eq!(
+            approvals.load(DEFAULT_PROFILE).unwrap().unwrap().level,
+            AccessLevel::Destructive
+        );
+        assert!(
+            fx.ui.text().contains("approved on this Mac"),
+            "{}",
+            fx.ui.text()
+        );
     }
 
     #[tokio::test]
@@ -1180,6 +1288,7 @@ mod tests {
                 codex_home: fx.codex_home.clone(),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
                 downloads: None,
+                approval: None,
             };
             connect(&mut env, &silent).await.unwrap_err().to_string()
         };
@@ -1201,6 +1310,7 @@ mod tests {
             codex_home: fx.codex_home.clone(),
             browser: BrowserDecision::Skip(SkipReason::Flag),
             downloads: None,
+            approval: None,
         };
         connect(&mut env, &silent).await.unwrap();
         assert!(
@@ -1294,7 +1404,7 @@ mod tests {
             text.contains("connect would ask for the JSON key file"),
             "{text}"
         );
-        assert!(text.contains("would get access read and write"), "{text}");
+        assert!(text.contains("would get access `write`"), "{text}");
         assert!(text.contains("[mcp_servers.play-console]"), "{text}");
         assert!(text.contains("Dry run: nothing was changed"), "{text}");
         assert!(fx.ui.questions.is_empty());

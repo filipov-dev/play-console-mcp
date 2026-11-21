@@ -302,7 +302,7 @@ fn next_steps(
 ) -> Vec<String> {
     let mut steps = Vec::new();
     let confirm = "it changes what users get, so preview it with dryRun first; committing \
-                   needs --allow-destructive and the user's confirmation";
+                   needs destructive access and the user's confirmation";
 
     if tracks_with_releases.is_empty() {
         steps.push(

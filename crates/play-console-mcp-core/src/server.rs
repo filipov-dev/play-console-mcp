@@ -891,7 +891,8 @@ pub fn server_instructions(
              `body_file` and `save_to` of `api_request`, and the files and directories of \
              composite tools) take a path (absolute, or relative to the server's working \
              directory) inside the allowed directories: {roots}. Other paths and symbolic links \
-             leading outside are rejected; the user can allow more with --allow-path. Downloads \
+             leading outside are rejected; the user can allow more directories for the \
+             server's profile with `play-console-mcp ui`. Downloads \
              never overwrite existing files. Large content (APKs, reports) is never returned in \
              responses: it is saved to `save_to`.",
             roots = files.describe_roots(),
@@ -1014,10 +1015,11 @@ fn access_text(level: AccessLevel, http: bool) -> &'static str {
         (AccessLevel::Read, false) => {
             "This server is read-only: only tools that read data are available. Tools that \
              change data (opening and changing edits, products, subscriptions, users) are \
-             enabled when the user starts the server with --allow-write, and tools that \
-             publish to users, affect money or delete data (committing an edit, refunds, \
-             price changes, replies to reviews) with --allow-destructive. If a task needs \
-             them, ask the user instead of looking for workarounds."
+             enabled when the user allows `write` access for the server's profile, and tools \
+             that publish to users, affect money or delete data (committing an edit, refunds, \
+             price changes, replies to reviews) with `destructive` access (the user does it \
+             with `play-console-mcp ui`, then restarts the client). If a task needs them, ask \
+             the user instead of looking for workarounds."
         }
         (AccessLevel::Read, true) => {
             "This server is read-only for this access token: only tools that read data are \
@@ -1031,8 +1033,8 @@ fn access_text(level: AccessLevel, http: bool) -> &'static str {
             "This server can read and change data, but not publish, delete or affect money: \
              committing an edit, rollouts outside edits, refunds and cancellations, prices and \
              activation of products, users and permissions, public replies to reviews and \
-             deleting need the user to start the server with --allow-destructive. Changes \
-             inside an open edit stay invisible to users until it is committed."
+             deleting need `destructive` access for the server's profile (`play-console-mcp \
+             ui`). Changes inside an open edit stay invisible to users until it is committed."
         }
         (AccessLevel::Write, true) => {
             "This server can read and change data with this access token, but not publish, \
@@ -1126,6 +1128,7 @@ mod tests {
         assert!(read.contains("has no file directory"), "{read}");
         // Флаги запуска и команды CLI к пользователю HTTP-сервера не относятся.
         assert!(!read.contains("--allow-write"), "{read}");
+        assert!(!read.contains("play-console-mcp ui"), "{read}");
         assert!(!read.contains("auth login"), "{read}");
         assert!(!read.contains("system keychain"), "{read}");
         let write = http(AccessLevel::Write, false, &disabled);
@@ -1145,7 +1148,8 @@ mod tests {
     fn instructions_depend_on_access() {
         let read = instructions(&ServerOptions::default());
         assert!(read.contains("(read-only access)"), "{read}");
-        assert!(read.contains("--allow-write") && read.contains("--allow-destructive"));
+        assert!(read.contains("`write` access") && read.contains("`destructive` access"));
+        assert!(read.contains("play-console-mcp ui"), "{read}");
         assert!(
             read.contains("Enabled toolsets: apps, releases, reviews, vitals;"),
             "{read}"

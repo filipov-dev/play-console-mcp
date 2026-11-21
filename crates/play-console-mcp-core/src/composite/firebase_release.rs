@@ -74,8 +74,8 @@ pub fn tools() -> Vec<CompositeTool> {
             "settings > Your apps) or its resource name projects/<project number>/apps/<app ",
             "id>. An .aab needs the Firebase app to be linked to the app in Google Play; the ",
             "tool checks this first. Distribution emails real people (invitations to new ",
-            "testers, a new release email to the others), so it runs only on a server started ",
-            "with --allow-destructive and only for the testers and groups the user named; on ",
+            "testers, a new release email to the others), so it runs only on a server with ",
+            "destructive access and only for the testers and groups the user named; on ",
             "other servers the tool uploads the build, sets the notes and reports that the ",
             "release was not distributed. Returns the upload result (RELEASE_CREATED, ",
             "RELEASE_UPDATED or RELEASE_UNMODIFIED for a binary uploaded before), the release ",
@@ -110,14 +110,14 @@ fn input_schema() -> Value {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "Email addresses of testers to distribute the release to; new \
-                    testers get an invitation email. Needs --allow-destructive. Pass only \
+                    testers get an invitation email. Needs destructive access. Pass only \
                     addresses the user gave."
             },
             "groups": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "Aliases of tester groups to distribute the release to (see \
-                    list_firebase_groups). Needs --allow-destructive."
+                    list_firebase_groups). Needs destructive access."
             },
             "wait_seconds": {
                 "type": "integer",
@@ -364,10 +364,11 @@ async fn upload_release(ctx: &Context, args: Value) -> Result<Value, ToolError> 
                 "distributed": false,
                 "to": recipients,
                 "reason": "Distributing a release emails the testers, which needs a server \
-                    started with --allow-destructive. The release was uploaded but nobody was \
-                    notified. Ask the user to restart the server with --allow-destructive and \
-                    then call distribute_firebase_release with this release name, or to \
-                    distribute it in the Firebase console."
+                    with destructive access. The release was uploaded but nobody was notified. \
+                    Ask the user to allow `destructive` access for the server's profile \
+                    (`play-console-mcp ui`) and restart the MCP client, then call \
+                    distribute_firebase_release with this release name, or to distribute it \
+                    in the Firebase console."
             })
         };
         output.insert("distribution".into(), distribution);
@@ -383,7 +384,7 @@ async fn upload_release(ctx: &Context, args: Value) -> Result<Value, ToolError> 
          Check invitations and installs with get_firebase_release."
     } else {
         "The release is not distributed yet: distribute it with distribute_firebase_release \
-         (testers and groups the user names; needs --allow-destructive) or in the Firebase \
+         (testers and groups the user names; needs destructive access) or in the Firebase \
          console."
     };
     output.insert("next_step".into(), json!(next));
@@ -747,7 +748,7 @@ mod tests {
         assert_eq!(out["distribution"]["distributed"], false);
         assert_eq!(out["distribution"]["to"]["groups"][0], "qa-team");
         let reason = out["distribution"]["reason"].as_str().unwrap();
-        assert!(reason.contains("--allow-destructive"), "{reason}");
+        assert!(reason.contains("destructive access"), "{reason}");
         assert!(out.get("release_notes").is_none());
     }
 

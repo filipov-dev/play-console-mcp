@@ -214,6 +214,8 @@ impl HttpSetup {
                 config,
                 transfer_timeout: Duration::from_secs(args.timeout.max(MIN_TRANSFER_TIMEOUT_SECS)),
                 vault: Arc::new(NoVault),
+                // Права HTTP-сервера задают флаги оператора, одобрение здесь не участвует.
+                warning: None,
             },
         })
     }
@@ -257,6 +259,7 @@ impl HttpSetup {
                 config,
                 transfer_timeout: base.transfer_timeout,
                 vault: Arc::clone(&base.vault),
+                warning: None,
             }
             .server()
             .with_context(|| format!("access token `{}`", client.name))?;

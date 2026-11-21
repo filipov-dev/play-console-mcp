@@ -10,7 +10,7 @@
 //! - рабочий каталог процесса сервера (stdio-клиенты запускают сервер в каталоге проекта),
 //!   если это не корень файловой системы и не домашний каталог — они слишком широкие;
 //! - системный временный каталог;
-//! - каталоги из `--allow-path`.
+//! - дополнительные каталоги (`allow_path` профиля после сужения флагами `--allow-path`).
 //!
 //! Временный каталог разрешён, чтобы работали подготовленные там файлы и скачивание во
 //! временные файлы; он общий для всех программ пользователя, поэтому это отмечено в `--help`
@@ -297,8 +297,8 @@ impl FilePolicy {
             return Ok(());
         }
         Err(FilePolicyError(format!(
-            "`{original}` is outside the allowed directories ({}); the user can allow more with \
-             `--allow-path <dir>`",
+            "`{original}` is outside the allowed directories ({}); the user can allow more \
+             directories for the server's profile (`allow_path`, set with `play-console-mcp ui`)",
             self.describe_roots()
         )))
     }
@@ -435,7 +435,7 @@ mod tests {
         let escaped = f.root.join("../outside/secret.txt");
         let err = f.policy.check_read(&s(&escaped)).unwrap_err();
         assert!(err.0.contains("outside the allowed directories"), "{err}");
-        assert!(err.0.contains("--allow-path"), "{err}");
+        assert!(err.0.contains("allow_path"), "{err}");
         let err = f.policy.check_read("../outside/secret.txt").unwrap_err();
         assert!(err.0.contains("outside the allowed directories"), "{err}");
         assert!(

@@ -186,8 +186,9 @@ const PACKAGE_NAME: PromptArg = PromptArg {
 
 const ACCESS_NOTE: &str = "If a tool below is not available, the server may run with dynamic \
 toolsets: call `list_toolsets` and turn on the needed toolsets with `enable_toolset`. A tool \
-above the server's access level is not registered: tell the user which flag enables it \
-(`--allow-write` or `--allow-destructive`) instead of working around it with `api_request`.";
+above the server's access level is not registered: tell the user which access it needs (write \
+or destructive, set for the server's profile with `play-console-mcp ui`) instead of working \
+around it with `api_request`.";
 
 const EDIT_NOTE: &str = "Google Play keeps one active edit per app: opening an edit discards \
 an uncommitted edit that another tool or a person in Play Console is working on, so do not run \
@@ -195,7 +196,8 @@ edit tools for the same app in parallel and warn the user if someone may be edit
 Play Console.";
 
 const FILES_NOTE: &str = "Tools that read or write local files work only inside the \
-directories the server allows (`--allow-path`); existing files are never overwritten.";
+directories the server allows (the extra directories of its profile); existing files are never \
+overwritten.";
 
 // ---------------------------------------------------------------------------------------
 // prepare_release
@@ -261,8 +263,8 @@ the edit again with `validate_edit` if anything was changed by hand.
 rollout fraction, release notes languages) and ask for an explicit confirmation. Do not commit \
 without a clear yes, and never commit to production without it.
 7. Publish (only after the confirmation): `commit_edit` (destructive) with the edit id. It \
-needs a server started with `--allow-destructive`; otherwise tell the user to commit the edit \
-in Play Console or to restart the server with that flag. Then call `release_status` again and \
+needs a server with destructive access; otherwise tell the user to commit the edit in Play \
+Console or to allow destructive access for the server's profile. Then call `release_status` again and \
 report the state.
 8. Afterwards: for a staged production rollout suggest the staged_rollout prompt; check \
 stability with `vitals_summary` a day or two after the release."
@@ -322,7 +324,7 @@ users.
 {EDIT_NOTE}
 
 Access levels: `release_manage` (write) validates every change in Google Play; it commits the \
-change, so that users get it, only on a server started with `--allow-destructive`; otherwise it \
+change, so that users get it, only on a server with destructive access; otherwise it \
 leaves the validated edit open and returns its id (it can be published with `commit_edit` \
 (destructive)). Before every real run tell the user what will change and get an explicit yes.
 
@@ -408,7 +410,7 @@ next to the review it answers. Read a single review with `get_review` when neede
 reply without the user's explicit approval of its final wording.
 6. Posting (only approved texts): `reply_review` (destructive) with the review id and the \
 approved text. The reply is public on Google Play and replaces an earlier reply to the same \
-review; the server must run with `--allow-destructive`.
+review; the server needs destructive access.
 7. Report what was posted and what is left.
 
 Reviews contain users' personal data (names, texts, devices): use them only for this task and \
@@ -475,7 +477,7 @@ fewer users than in production), when it started, and whether the version is hal
 version), the new clusters with a one-line diagnosis each, and a recommendation: keep rolling \
 out, pause, or halt.
 6. Action (only after the user's explicit confirmation): halting a rollout is \
-`release_manage` (write; it commits only with `--allow-destructive`) with action halt; run it \
+`release_manage` (write; it commits only with destructive access) with action halt; run it \
 with dryRun true first. Do nothing that changes the release without a clear yes.
 
 Error reports may contain user data from logs and device details: quote only what is needed to \
@@ -550,8 +552,8 @@ also created inactive.
 6. Summary: show the user the product, the base plans with billing periods and prices in the \
 main regions, and the offers. Ask for an explicit confirmation to activate them.
 7. Activation (only after the confirmation): `activate_base_plan` (destructive) for each base \
-plan, then `activate_subscription_offer` (destructive) for each offer. The server must run with \
-`--allow-destructive`. Deactivation later (`deactivate_base_plan` (destructive)) stops new \
+plan, then `activate_subscription_offer` (destructive) for each offer. The server needs \
+destructive access. Deactivation later (`deactivate_base_plan` (destructive)) stops new \
 purchases but keeps existing subscribers.
 8. Price changes for existing subscribers (`migrate_base_plan_prices` (destructive)) are out of \
 scope: discuss them separately with the user.
@@ -608,9 +610,9 @@ files, not in the requests.
 `image_sync` (write) with dry_run false. Without commit they leave a validated edit open and \
 return its id; run the edit tools one after another, never in parallel.
 6. Publish (only after an explicit confirmation): pass commit true to the last tool on a \
-server with `--allow-destructive`, or commit the open edit with `commit_edit` (destructive). \
-Listing changes may go to Google's review before they are live. Without the flag tell the user \
-to commit in Play Console or restart the server with it.
+server with destructive access, or commit the open edit with `commit_edit` (destructive). \
+Listing changes may go to Google's review before they are live. Without that access tell the \
+user to commit in Play Console or to allow destructive access for the server's profile.
 7. Report the applied changes per language and the edit state."
     )
 }
@@ -749,7 +751,7 @@ internal); changing it is `update_edit_testers` (write) and needs a commit.
 3. Upload with `bundle_upload` (write) with track internal and release_status completed and \
 release notes if the user has them. Without commit the validated edit stays open.
 4. After the user's explicit confirmation publish it: commit true on a server with \
-`--allow-destructive` or `commit_edit` (destructive) with the edit id. Internal releases are \
+destructive access or `commit_edit` (destructive) with the edit id. Internal releases are \
 available to testers within minutes.
 
 C. APKs for devices without Google Play (optional): after the bundle is on Google Play call \
@@ -956,7 +958,7 @@ mod tests {
                 }
                 if destructive {
                     assert!(
-                        text.contains("explicit") && text.contains("--allow-destructive"),
+                        text.contains("explicit") && text.contains("destructive access"),
                         "prompt {} must ask for an explicit confirmation",
                         prompt.name
                     );

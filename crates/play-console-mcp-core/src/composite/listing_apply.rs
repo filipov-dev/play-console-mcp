@@ -444,7 +444,8 @@ async fn apply(ctx: &Context, args: Value) -> Result<Value, ToolError> {
     let local = listing::read_metadata(ctx, dir)?;
     if !dry_run && !ctx.access.allows(AccessLevel::Write) {
         return Err(ToolError::new(
-            "applying the listing needs a server started with --allow-write",
+            "applying the listing needs a server with `write` access: ask the user to allow it \
+             for the server's profile (`play-console-mcp ui`), or call with dry_run true",
         ));
     }
 
@@ -487,7 +488,7 @@ async fn apply(ctx: &Context, args: Value) -> Result<Value, ToolError> {
             "next_step".into(),
             json!(
                 "Show these changes to the user. To apply them, call listing_apply again with \
-                 dry_run false (and commit true to publish, which needs --allow-destructive)."
+                 dry_run false (and commit true to publish, which needs destructive access)."
             ),
         );
         return Ok(Value::Object(result));

@@ -1056,7 +1056,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.message().contains("--allow-write"), "{err}");
+        assert!(err.message().contains("`write` access"), "{err}");
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

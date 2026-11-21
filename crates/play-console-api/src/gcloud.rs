@@ -546,12 +546,28 @@ mod tests {
     }
 
     /// Поддельный gcloud: shell-скрипт во временном каталоге.
+    ///
+    /// Файл пишет отдельный процесс `sh`, а не этот: если тест держит открытый
+    /// на запись дескриптор скрипта, параллельный тест может в этот момент
+    /// сделать fork и унаследовать его до exec, и запуск скрипта падает с
+    /// «Text file busy» (ETXTBSY).
     #[cfg(unix)]
     fn fake_gcloud(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
         let path = dir.join("gcloud");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
         path
     }
 

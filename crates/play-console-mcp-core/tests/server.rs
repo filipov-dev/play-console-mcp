@@ -233,10 +233,14 @@ async fn google_errors_are_tool_results() {
     // Инструмент выше уровня доступа объясняет, какой флаг нужен.
     let result = call(&client, "create_edit", json!({"packageName": "x"})).await;
     assert_eq!(result.is_error, Some(true));
-    assert!(text(&result).contains("--allow-write"), "{}", text(&result));
+    assert!(
+        text(&result).contains("`write` access"),
+        "{}",
+        text(&result)
+    );
     let result = call(&client, "commit_edit", json!({})).await;
     assert!(
-        text(&result).contains("--allow-destructive"),
+        text(&result).contains("`destructive` access"),
         "{}",
         text(&result)
     );
@@ -245,7 +249,11 @@ async fn google_errors_are_tool_results() {
     for name in ["upload_edit_bundle", "bundle_upload"] {
         let result = call(&client, name, json!({})).await;
         assert_eq!(result.is_error, Some(true));
-        assert!(text(&result).contains("--allow-write"), "{}", text(&result));
+        assert!(
+            text(&result).contains("`write` access"),
+            "{}",
+            text(&result)
+        );
     }
 
     // Неизвестный инструмент — ошибка протокола.
@@ -441,7 +449,11 @@ async fn api_search_and_api_request() {
     )
     .await;
     assert_eq!(result.is_error, Some(true));
-    assert!(text(&result).contains("--allow-write"), "{}", text(&result));
+    assert!(
+        text(&result).contains("`write` access"),
+        "{}",
+        text(&result)
+    );
     // Чужой хост не принимается.
     let result = call(
         &client,

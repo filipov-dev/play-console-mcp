@@ -101,8 +101,8 @@ pub fn schema_properties() -> Map<String, Value> {
         "commit": {
             "type": "boolean",
             "description": "Commit the edit after validation, which publishes the changes on \
-                Google Play. Works only when the server allows destructive actions \
-                (`--allow-destructive`); otherwise the validated edit is left open and its \
+                Google Play. Works only when the server has destructive access; \
+                otherwise the validated edit is left open and its \
                 id is returned. Default: false. Ask the user before committing."
         },
         "changesNotSentForReview": {
@@ -235,7 +235,8 @@ where
     if !ctx.access.allows(AccessLevel::Write) {
         return Err(ToolError::new(format!(
             "changing `{package}` needs an edit, and this server is read-only; ask the user \
-             to restart it with `--allow-write`"
+             to allow `write` access for the server's profile with `play-console-mcp ui` and \
+             restart the MCP client"
         )));
     }
 
@@ -269,9 +270,10 @@ where
         let next_step = if options.commit {
             format!(
                 "The edit `{id}` is validated but was not committed: committing publishes the \
-                 changes on Google Play, and this server runs without `--allow-destructive`. \
-                 The changes are not live. To publish them, ask the user to restart the \
-                 server with `--allow-destructive`, then call `commit_edit` with packageName \
+                 changes on Google Play, and this server runs without destructive access. \
+                 The changes are not live. To publish them, ask the user to allow \
+                 `destructive` access for the server's profile (`play-console-mcp ui`) and \
+                 restart the MCP client, then call `commit_edit` with packageName \
                  `{package}` and editId `{id}`. The edit expires {expiry}; opening another \
                  edit for this app (with any tool or in Play Console) discards it.",
                 id = edit.id,
@@ -281,7 +283,7 @@ where
             format!(
                 "The edit `{id}` is validated but not committed, so the changes are not live. \
                  To publish them, call `commit_edit` with packageName `{package}` and editId \
-                 `{id}` (needs a server started with `--allow-destructive`; ask the user \
+                 `{id}` (needs a server with destructive access; ask the user \
                  first); to discard them, call `delete_edit`. The edit expires {expiry}; \
                  opening another edit for this app (with any tool or in Play Console) \
                  discards it.",
@@ -646,7 +648,7 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.state, EditState::Validated);
         let next = outcome.next_step.clone().unwrap();
-        assert!(next.contains("--allow-destructive"), "{next}");
+        assert!(next.contains("destructive access"), "{next}");
         assert!(
             next.contains("`commit_edit`") && next.contains("`e1`"),
             "{next}"
@@ -919,7 +921,7 @@ mod tests {
         let err = run(&ctx, &options(false, None), |_| async { Ok(()) })
             .await
             .unwrap_err();
-        assert!(err.message().contains("--allow-write"), "{err}");
+        assert!(err.message().contains("`write` access"), "{err}");
     }
 
     #[test]

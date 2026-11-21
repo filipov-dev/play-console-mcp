@@ -57,9 +57,9 @@ pub fn tools() -> Vec<CompositeTool> {
             "inProgress with a rollout fraction, halted, completed), a release name and release ",
             "notes per language. Returns the versionCode, the SHA-256 of the file (and whether ",
             "it matches the one Google computed), the edit id and what to do next. Without ",
-            "`commit` (or on a server without --allow-destructive) the validated edit is left ",
+            "`commit` (or on a server without destructive access) the validated edit is left ",
             "uncommitted, so nothing is live until `commit_edit`; `commit: true` publishes the ",
-            "release and needs --allow-destructive; ask the user before committing to ",
+            "release and needs destructive access; ask the user before committing to ",
             "production. The tool works in an edit: it opens one, applies the changes, ",
             "validates them and commits only when `commit` is true and the server allows ",
             "destructive actions; otherwise it returns the validated edit's id. Google Play ",
@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(result["deobfuscation_files"][1]["versionCode"], 42);
         assert_eq!(result["track"], track_body);
         let next = result["next_step"].as_str().unwrap();
-        assert!(next.contains("--allow-destructive"), "{next}");
+        assert!(next.contains("destructive access"), "{next}");
         // Адрес сессии не попадает в ответ.
         let text = result.to_string();
         assert!(!text.contains(SESSION_ID), "{text}");

@@ -8,7 +8,7 @@
 //! - Системные APK (для образа системы): `systemapks.variants.list` и
 //!   `systemapks.variants.download`. Создание варианта (`systemapks.variants.create`) —
 //!   операция записи: инструмент её не выполняет (он уровня чтения), агент вызывает
-//!   отдельный сгенерированный инструмент, который регистрируется только с `--allow-write`.
+//!   отдельный сгенерированный инструмент, который регистрируется только при уровне записи.
 //!
 //! Файлы скачиваются через [`play_console_api::ApiClient::download_to_file`]: потоково, с
 //! лимитом, во временный файл и затем под итоговым именем без перезаписи. В ответе — пути,
@@ -929,7 +929,7 @@ async fn system(ctx: &Context, args: &Args) -> ToolResult {
             .map(|op| op.tool_name)
             .unwrap_or("the systemapks variants create tool");
         format!(
-            "Create a variant with {tool} (write access: the server must run with --allow-write; \
+            "Create a variant with {tool} (needs `write` access for the server's profile; \
              ask the user first) with body {{\"deviceSpec\": {{\"supportedAbis\": [...], \
              \"supportedLocales\": [...], \"screenDensity\": ...}}}}, then download it here."
         )

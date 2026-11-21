@@ -226,7 +226,7 @@ async fn enabled_toolsets_respect_the_access_level() {
     .await;
     assert_eq!(result.is_error, Some(true));
     assert!(
-        text(&result).contains("--allow-destructive"),
+        text(&result).contains("`destructive` access"),
         "{}",
         text(&result)
     );
@@ -405,7 +405,11 @@ async fn custom_tools_are_registered_from_start() {
     // Выше уровня доступа — не зарегистрирован, вызов объясняет, какой флаг нужен.
     let result = server.call("open_edit", args(json!({}))).await.unwrap();
     assert_eq!(result.is_error, Some(true));
-    assert!(text(&result).contains("--allow-write"), "{}", text(&result));
+    assert!(
+        text(&result).contains("`write` access"),
+        "{}",
+        text(&result)
+    );
 
     for tool in ["enable_toolset", "disable_toolset"] {
         let result = server

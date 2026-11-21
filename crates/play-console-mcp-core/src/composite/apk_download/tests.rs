@@ -345,7 +345,7 @@ async fn system_variants_are_listed_and_downloaded() {
     )
     .await
     .unwrap_err();
-    assert!(err.message().contains("--allow-write"), "{err}");
+    assert!(err.message().contains("`write` access"), "{err}");
     let create = spec::operations()
         .iter()
         .find(|op| op.operation_id == SYSTEM_CREATE)
