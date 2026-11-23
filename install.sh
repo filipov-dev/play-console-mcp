@@ -27,6 +27,10 @@ v0.3.2 play-console-mcp-v0.3.2-macos-universal.tar.gz 3c9fcda84669adaae3abb50ecb
 v0.3.2 play-console-mcp-v0.3.2-linux-x86_64.tar.gz 2f16d34331a6934ac7afd979b668b36b64cb96f65892ac622efeb71a1c2ad688 https://github.com/filipov-dev/play-console-mcp/releases/download/v0.3.2/play-console-mcp-v0.3.2-linux-x86_64.tar.gz
 v0.3.2 play-console-mcp-v0.3.2-linux-aarch64.tar.gz 7a94a631f6b9dd593e1b2b569ec69e55f440e367587325af073d897b8e74f93b https://github.com/filipov-dev/play-console-mcp/releases/download/v0.3.2/play-console-mcp-v0.3.2-linux-aarch64.tar.gz
 v0.3.2 SHA256SUMS - https://github.com/filipov-dev/play-console-mcp/releases/download/v0.3.2/SHA256SUMS
+v0.2.0 play-console-mcp-v0.2.0-macos-universal.tar.gz 5759618c13ffaa3738d3988ebc4954808abd75999ca4ecb90ecd3348befa6025 https://github.com/filipov-dev/play-console-mcp/releases/download/v0.2.0/play-console-mcp-v0.2.0-macos-universal.tar.gz
+v0.2.0 play-console-mcp-v0.2.0-linux-x86_64.tar.gz b2b335aa39a49893996bf38deb092dd57e78f8a7408992fbb624f4737ba720a3 https://github.com/filipov-dev/play-console-mcp/releases/download/v0.2.0/play-console-mcp-v0.2.0-linux-x86_64.tar.gz
+v0.2.0 play-console-mcp-v0.2.0-linux-aarch64.tar.gz 266310dff6f20bb686efc33dd37855145427107ed3d6d59c8f1aba01217a4c5f https://github.com/filipov-dev/play-console-mcp/releases/download/v0.2.0/play-console-mcp-v0.2.0-linux-aarch64.tar.gz
+v0.2.0 SHA256SUMS - https://github.com/filipov-dev/play-console-mcp/releases/download/v0.2.0/SHA256SUMS
 v0.1.1 play-console-mcp-v0.1.1-macos-universal.tar.gz 44aadcc406a12e15a5aadd6115cdae008f92eab171093801e632debd56d3e5e6 https://github.com/filipov-dev/play-console-mcp/releases/download/v0.1.1/play-console-mcp-v0.1.1-macos-universal.tar.gz
 v0.1.1 play-console-mcp-v0.1.1-linux-x86_64.tar.gz c69a4e4885973214a92ff968cc446e5d3478876f30c5a6666dd9b2404d06c607 https://github.com/filipov-dev/play-console-mcp/releases/download/v0.1.1/play-console-mcp-v0.1.1-linux-x86_64.tar.gz
 v0.1.1 play-console-mcp-v0.1.1-linux-aarch64.tar.gz 376ea60df35201fd802af27faed83644dcc32d415af1abc1964e1ecff561f2f5 https://github.com/filipov-dev/play-console-mcp/releases/download/v0.1.1/play-console-mcp-v0.1.1-linux-aarch64.tar.gz
