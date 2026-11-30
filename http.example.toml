@@ -1,0 +1,33 @@
+# Пример настроек HTTP-режима для compose.yaml. Скопируйте его и впишите хеш своего токена:
+#
+#   cp http.example.toml http.toml
+#
+# Все поля описаны в docs/http.md. Файл читается при запуске: после изменений перезапустите
+# сервер. Читать его должен пользователь контейнера (uid 10001); секретов в нём нет.
+
+# Внутри контейнера — все интерфейсы; на хосте compose.yaml публикует порт только на
+# loopback.
+listen = "0.0.0.0:8768"
+# Имя сервиса — для других контейнеров этой сети (http://play-console-mcp:8768/mcp). Сюда же
+# добавьте имя reverse proxy, если он передаёт исходный Host.
+allowed_hosts = ["play-console-mcp"]
+# Ключ сервисного аккаунта из секрета Docker. Уберите, если у всех токенов
+# google_token = "client".
+key_file = "/run/secrets/play-console-key"
+
+# Потолок для токенов: read, write или destructive.
+access = "read"
+# toolsets = ["apps", "releases"]
+# allow_path = ["/data"]
+# log_level = "info"
+
+# По записи на клиента. Новый токен и его хеш:
+#   TOKEN=$(openssl rand -hex 32)
+#   printf %s "$TOKEN" | sha256sum
+# Нули ниже ни одному токену не соответствуют: замените их своим хешем.
+[[tokens]]
+name = "reader"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# access = "write"            # не выше access сервера, по умолчанию read
+# toolsets = ["apps"]         # по умолчанию наборы сервера
+# google_token = "client"     # клиент присылает свой токен Google, по умолчанию server

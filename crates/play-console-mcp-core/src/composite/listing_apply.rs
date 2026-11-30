@@ -23,6 +23,7 @@ use super::edits::{self, Edit, EditOptions};
 use super::listing::{self, DETAILS_FIELDS, LocalMetadata, normalized, read_only_edit, text_diff};
 use super::media::{bool_arg, required_str};
 use super::{CompositeTool, Context, ToolError, ToolFuture};
+use crate::registry::access_hint;
 
 const PATCH_LISTING: &str = "androidpublisher.edits.listings.patch";
 const UPDATE_LISTING: &str = "androidpublisher.edits.listings.update";
@@ -443,10 +444,11 @@ async fn apply(ctx: &Context, args: Value) -> Result<Value, ToolError> {
     // Каталог и длины — до любых запросов.
     let local = listing::read_metadata(ctx, dir)?;
     if !dry_run && !ctx.access.allows(AccessLevel::Write) {
-        return Err(ToolError::new(
-            "applying the listing needs a server with `write` access: ask the user to allow it \
-             for the server's profile (`play-console-mcp ui`), or call with dry_run true",
-        ));
+        return Err(ToolError::new(format!(
+            "applying the listing needs a server with `write` access: ask the user to {}, or \
+             call with dry_run true",
+            access_hint(AccessLevel::Write)
+        )));
     }
 
     let package = options.package_name.clone();

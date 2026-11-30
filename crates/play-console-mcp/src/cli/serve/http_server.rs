@@ -1,10 +1,20 @@
-//! `serve --http`: MCP-сервер через Streamable HTTP (`POST /mcp`) с ключом на стороне сервера.
+//! `serve --http-config`: MCP-сервер через Streamable HTTP (`POST /mcp`) с учётными данными
+//! на стороне сервера.
 //!
-//! В отличие от stdio, сервер работает не на машине агента и обслуживает нескольких
-//! клиентов. Ключ сервисного аккаунта остаётся на сервере (системное хранилище по профилю
-//! или файл секрета `--key-file`, [`super::key_file`]) и по сети не ходит: клиенты
-//! присылают только свой токен доступа к MCP в `Authorization: Bearer <токен>`
-//! ([`super::access_tokens`]). У каждого токена свой уровень доступа и наборы инструментов:
+//! Все настройки — в одном файле TOML: общие поля разбирает [`HttpConfig`], остальные —
+//! [`HttpService`]. Настройки stdio из профиля (права, наборы, пределы, файлы инструментов,
+//! логи) и `tools.toml` пользователя в HTTP-режиме не действуют.
+//!
+//! Сервер обслуживает нескольких клиентов. Учётные данные остаются на сервере: их даёт
+//! профиль или файл секрета `key_file` ([`super::key_file`]). Клиенты присылают только свой
+//! токен доступа к MCP в `Authorization: Bearer <токен>` ([`AccessTokens`]).
+//!
+//! Файл настроек может изменить и агент. Поэтому с учётными данными профиля любого типа
+//! права из файла ограничены правами профиля, на macOS — одобренными
+//! ([`HttpConfig::limit_to_profile`]): это первый шаг, до построения чего-либо по файлу. С
+//! `key_file` и с токенами Google клиентов права задаёт только файл.
+//!
+//! У каждого токена доступа свой уровень доступа и наборы инструментов:
 //! для каждого сочетания при запуске собирается свой [`PlayConsoleServer`], общий у них
 //! только источник токенов Google. Токен с `google_token = "client"` вместо ключа сервера
 //! использует access token Google из заголовка `X-Google-Access-Token`: на время запроса
@@ -28,9 +38,10 @@
 //! повторно проверяет `Host` и `Origin` с теми же списками и ограничивает размер тела (413).
 //!
 //! Локальных файлов клиента у HTTP-сервера нет: инструменты с файлами работают только с
-//! каталогами сервера из `--allow-path`, без них они не регистрируются.
+//! каталогами сервера из `allow_path`, без них они не регистрируются.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,24 +53,27 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTI
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
-use play_console_api::auth::KeyStore;
+use mcp_kit::approval::{self, ApprovalStore};
+use mcp_kit::http::{AccessTokens, HttpClient, HttpConfig, HttpSpec, MAX_TOKEN_LEN, MIN_TOKEN_LEN};
+use play_console_api::auth::{KeyStore, KeyringStore};
 use play_console_api::executor::ClientConfig;
 use play_console_api::oauth::{SCOPES, StaticToken};
 use play_console_api::{AccessLevel, TokenSource};
 use play_console_mcp_core::composite::SecretVault;
 use play_console_mcp_core::{
-    FilePolicy, HttpMode, PlayConsoleServer, ServerOptions, ToolError, access_from_flags,
-    access_name, normalize_toolsets,
+    FilePolicy, HttpMode, PlayConsoleServer, ServerOptions, ToolError, access_name,
 };
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use super::access_tokens::{AccessTokens, GoogleToken, MAX_TOKEN_LEN, MIN_TOKEN_LEN};
-use super::{MIN_TRANSFER_TIMEOUT_SECS, ServeArgs, Setup, key_file};
-use crate::cli::{jq_worker, tools};
+use super::{Setup, api_level, init_logging, key_file, server_options, toolsets, transfer_timeout};
+use crate::clients::EXE_STEM;
 use crate::credentials::{Credentials, service_token_sources, token_source};
-use crate::profiles::{ProfileRepo, load_profile_with};
+use crate::profiles::{
+    DEFAULT_PROFILE, ProfileRepo, ProfileSettings, load_credentials, validate_profile_name,
+};
 
 /// Адрес по умолчанию: только локальные подключения.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8768";
@@ -77,6 +91,48 @@ pub const GOOGLE_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-google-ac
 const MAX_GOOGLE_TOKEN_LEN: usize = 4096;
 const CHALLENGE: &str = "Bearer realm=\"play-console-mcp\"";
 
+/// Поле токена доступа: чей токен Google используют его запросы.
+const GOOGLE_TOKEN_OPTION: &str = "google_token";
+/// Что есть в HTTP-режиме этого сервера.
+const HTTP_SPEC: HttpSpec = HttpSpec {
+    tokens: true,
+    token_options: &[(GOOGLE_TOKEN_OPTION, &["server", "client"])],
+    files: true,
+};
+
+/// Поля файла настроек, кроме общих: откуда сервер берёт учётные данные.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpService {
+    /// Профиль (по умолчанию `default`). Вместе с `key_file` — только его пакеты и бакет
+    /// отчётов, если он есть.
+    profile: Option<String>,
+    /// Ключ сервисного аккаунта из файла секрета вместо учётных данных профиля.
+    key_file: Option<PathBuf>,
+}
+
+/// Файл настроек HTTP-режима.
+pub type HttpFile = HttpConfig<HttpService>;
+
+/// Чей токен Google используют запросы с токеном доступа (`google_token`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoogleToken {
+    /// Токен по учётным данным сервера.
+    Server,
+    /// Токен клиента из заголовка [`GOOGLE_TOKEN_HEADER`].
+    Client,
+}
+
+impl GoogleToken {
+    /// Значения уже проверены при разборе файла ([`HTTP_SPEC`]).
+    fn of(client: &HttpClient) -> Self {
+        match client.options.get(GOOGLE_TOKEN_OPTION) {
+            Some(&"client") => Self::Client,
+            _ => Self::Server,
+        }
+    }
+}
+
 /// Настройки HTTP-транспорта.
 #[derive(Debug, Clone)]
 pub struct HttpOptions {
@@ -93,73 +149,100 @@ pub struct HttpSetup {
     pub listen: SocketAddr,
     pub http: HttpOptions,
     pub tokens: AccessTokens,
+    /// Настройки серверов токенов, в порядке токенов.
+    variants: Vec<Variant>,
     /// Шаблон серверов токенов: уровень доступа сервера, наборы по умолчанию, файлы,
     /// клиент API с источником токенов Google сервера (`None`, если ключ не нужен).
     pub base: Setup,
+    /// Предупреждение для stderr: права файла урезаны до одобренных прав профиля.
+    pub warning: Option<String>,
 }
 
 impl HttpSetup {
-    /// Собирает настройки из флагов. `repo` — каталог профилей: без него (`--key-file` в
-    /// контейнере без каталога конфигурации) настройки профиля пустые.
+    /// Собирает настройки из файла. `repo` — каталог профилей; с `key_file` его может не
+    /// быть (контейнер). `approvals` — одобренные права (`None` на платформах без
+    /// одобрения).
     pub fn load(
-        args: &ServeArgs,
+        mut file: HttpFile,
         store: &dyn KeyStore,
         repo: Option<&ProfileRepo>,
+        approvals: Option<&dyn ApprovalStore>,
     ) -> anyhow::Result<Self> {
-        args.validate()?;
-        let tokens_path = args.access_tokens.as_deref().ok_or_else(|| {
-            anyhow!(
-                "--http needs --access-tokens <file>: a TOML file with the SHA-256 of every \
-                 access token of MCP clients (see `play-console-mcp serve --help`)"
-            )
-        })?;
-        let max_access = access_from_flags(args.allow_write, args.allow_destructive);
-        let tokens = AccessTokens::load(tokens_path, max_access)?;
-        let toolsets = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-
-        // Файлы — только каталоги сервера из `--allow-path`: рабочий и временный каталоги
-        // сервера к клиенту отношения не имеют. Относительные пути — от первого каталога.
-        let (files, local_files) = if args.allow_path.is_empty() {
-            (FilePolicy::disabled(), false)
-        } else {
-            let policy = FilePolicy::new(&args.allow_path).map_err(|err| anyhow!(err))?;
-            let base_dir = policy.roots().first().cloned();
-            let policy = match base_dir {
-                Some(dir) => policy.with_base_dir(dir),
-                None => policy,
-            };
-            (policy, true)
-        };
-
-        let profile = args.profile();
+        let profile = file
+            .service
+            .profile
+            .take()
+            .unwrap_or_else(|| DEFAULT_PROFILE.to_owned());
+        validate_profile_name(&profile)?;
         let settings = match repo {
-            Some(repo) => repo.get(profile)?.unwrap_or_default(),
-            None => Default::default(),
+            Some(repo) => repo.settings(&profile)?,
+            None => ProfileSettings::default(),
         };
-        let needs_key = tokens
+        let needs_key = file
+            .tokens
             .clients()
-            .any(|client| client.google_token == GoogleToken::Server);
-        // Учётные данные сервера: файл секрета (только ключ сервисного аккаунта) или профиль
-        // любого типа из хранилища хоста (ключ, gcloud impersonation, свой OAuth-клиент).
-        let credentials = match (needs_key, args.key_file.as_deref()) {
+            .any(|client| GoogleToken::of(client) == GoogleToken::Server);
+        let mut warning = None;
+        // Учётные данные сервера: файл секрета (только ключ сервисного аккаунта) или
+        // профиль любого типа (ключ, gcloud impersonation, свой OAuth-клиент).
+        let credentials = match (needs_key, file.service.key_file.as_deref()) {
             (true, Some(path)) => Some(Credentials::ServiceAccount(key_file::load(path)?)),
             (true, None) => {
-                let repo = repo.ok_or_else(|| {
-                    anyhow!(
-                        "cannot read the profiles: pass the service account key with \
-                         --key-file <path>"
-                    )
-                })?;
-                let profile = load_profile_with(repo, store, profile)
-                    .with_context(|| format!("cannot load profile `{profile}`"))?;
-                Some(profile.credentials)
+                if repo.is_none() {
+                    bail!(
+                        "cannot read the profiles: set `key_file` in the file to the service \
+                         account key"
+                    );
+                }
+                // Учётные данные профиля — только с его правами. Ниже этого места права и
+                // токены файла уже ограничены, до него по ним ничего не строится.
+                warning = file.limit_to_profile(
+                    approvals,
+                    EXE_STEM,
+                    &profile,
+                    &settings.config().access,
+                )?;
+                Some(
+                    load_credentials(&settings, store, &profile)
+                        .with_context(|| format!("cannot load profile `{profile}`"))?,
+                )
             }
             (false, Some(_)) => bail!(
-                "--key-file is not used: every access token has google_token = \"client\", so \
+                "`key_file` is not used: every access token has google_token = \"client\", so \
                  the clients send their own Google access tokens"
             ),
             (false, None) => None,
         };
+
+        // Файлы — только каталоги сервера из `allow_path`: рабочий и временный каталоги
+        // сервера к клиенту отношения не имеют. Относительные пути — от первого каталога.
+        let allow_path = &file.config.access.allow_path;
+        let files = match allow_path.first() {
+            None => FilePolicy::disabled(),
+            Some(_) => {
+                let policy = FilePolicy::new(allow_path).map_err(|err| anyhow!(err))?;
+                match policy.roots().first().cloned() {
+                    Some(dir) => policy.with_base_dir(dir),
+                    None => policy,
+                }
+            }
+        };
+        let options = ServerOptions {
+            profile: Some(profile),
+            packages: settings.packages,
+            reports_bucket: settings.reports_bucket,
+            local_files: !allow_path.is_empty(),
+            http: Some(HttpMode::default()),
+            // Каталог конфигурации пользователя к HTTP-серверу не относится: только файлы
+            // инструментов из `tools_file`.
+            ..server_options(&file.config, None)?
+        };
+        let variants = file
+            .tokens
+            .clients()
+            .map(|client| Variant::new(client, &options))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
         // Учётные данные уходят в источник токенов; токен выпускается при первом запросе.
         let google_tokens: Option<Arc<dyn TokenSource>> = match &credentials {
             Some(credentials) => Some(
@@ -175,26 +258,10 @@ impl HttpSetup {
         if let Some(credentials) = &credentials {
             config.service_tokens = service_token_sources(credentials);
         }
-        config.timeout = Duration::from_secs(args.timeout);
-        config.max_response_bytes = args.max_response_bytes;
+        config.timeout = Duration::from_secs(file.config.limits.timeout_secs());
+        config.max_response_bytes = file.config.limits.response_bytes();
 
-        let options = ServerOptions {
-            max_access,
-            toolsets: (!toolsets.is_empty()).then_some(toolsets),
-            // Без сессий включённые наборы негде хранить (флаг с --http отклоняет clap).
-            dynamic_toolsets: false,
-            profile: Some(profile.to_owned()),
-            packages: settings.packages.clone(),
-            reports_bucket: settings.reports_bucket.clone(),
-            // Только явные файлы: каталог конфигурации пользователя к HTTP-серверу не
-            // относится.
-            custom_tools: tools::load(None, &args.tools_file)?,
-            jq: jq_worker::current_runner(),
-            local_files,
-            http: Some(HttpMode::default()),
-            ..ServerOptions::default()
-        };
-        let listen = match args.listen {
+        let listen = match file.listen {
             Some(listen) => listen,
             None => DEFAULT_LISTEN
                 .parse()
@@ -203,68 +270,45 @@ impl HttpSetup {
         Ok(Self {
             listen,
             http: HttpOptions {
-                allowed_hosts: allowed_hosts(listen, &args.allowed_host),
-                allowed_origins: args.allowed_origin.clone(),
-                max_request_bytes: args.max_request_bytes.unwrap_or(DEFAULT_MAX_REQUEST_BYTES),
+                allowed_hosts: allowed_hosts(listen, &file.allowed_hosts),
+                allowed_origins: file.allowed_origins,
+                max_request_bytes: file.max_request_bytes.unwrap_or(DEFAULT_MAX_REQUEST_BYTES),
             },
-            tokens,
+            tokens: file.tokens,
+            variants,
             base: Setup {
                 options,
                 files,
                 config,
-                transfer_timeout: Duration::from_secs(args.timeout.max(MIN_TRANSFER_TIMEOUT_SECS)),
+                transfer_timeout: transfer_timeout(&file.config),
                 vault: Arc::new(NoVault),
-                // Права HTTP-сервера задают флаги оператора, одобрение здесь не участвует.
-                warning: None,
             },
+            warning,
         })
     }
 
-    /// Серверы токенов: по одному на сочетание уровня доступа, наборов и источника токена
-    /// Google. Ошибка — например, неизвестный набор в `--tools-file`.
+    /// Серверы токенов; одинаковым настройкам достаётся один сервер. Ошибка — например,
+    /// неизвестный инструмент в файле из `tools_file`.
     pub fn clients(self) -> anyhow::Result<Clients> {
-        let base = self.base;
-        let mut built: Vec<(Variant, PlayConsoleServer)> = Vec::new();
+        let mut built: Vec<(&Variant, PlayConsoleServer)> = Vec::new();
         let mut servers = Vec::new();
-        for client in self.tokens.clients() {
-            let variant = Variant {
-                access: client.access,
-                toolsets: client
-                    .toolsets
-                    .clone()
-                    .or_else(|| base.options.toolsets.clone()),
-                google_token: client.google_token,
+        for (client, variant) in self.tokens.clients().zip(&self.variants) {
+            let known = built.iter().find(|(known, _)| *known == variant);
+            let server = match known {
+                Some((_, server)) => server.clone(),
+                None => {
+                    let server = variant
+                        .server(&self.base)
+                        .with_context(|| format!("access token `{}`", client.name))?;
+                    built.push((variant, server.clone()));
+                    server
+                }
             };
-            if let Some((_, server)) = built.iter().find(|(known, _)| known == &variant) {
-                servers.push(server.clone());
-                continue;
-            }
-            let mut options = base.options.clone();
-            options.max_access = variant.access;
-            options.toolsets = variant.toolsets.clone();
-            options.http = Some(HttpMode {
-                client_google_token: variant.google_token == GoogleToken::Client,
+            servers.push(ClientServer {
+                name: client.name.clone(),
+                google_token: variant.google_token,
+                server,
             });
-            let mut config = base.config.clone();
-            if variant.google_token == GoogleToken::Client {
-                // Токены сервера такому клиенту недоступны ни для одного сервиса (и для
-                // Firebase App Distribution): без токена из запроса вызов API завершается
-                // ошибкой «нет учётных данных», а не уходит с ключом сервера. Токен клиента
-                // один на все API: для Firebase он должен включать область cloud-platform.
-                config.clear_tokens();
-            }
-            let server = Setup {
-                options,
-                files: base.files.clone(),
-                config,
-                transfer_timeout: base.transfer_timeout,
-                vault: Arc::clone(&base.vault),
-                warning: None,
-            }
-            .server()
-            .with_context(|| format!("access token `{}`", client.name))?;
-            servers.push(server.clone());
-            built.push((variant, server));
         }
         Ok(Clients {
             tokens: self.tokens,
@@ -273,7 +317,7 @@ impl HttpSetup {
     }
 }
 
-/// Сочетание настроек, для которого собирается отдельный сервер.
+/// Настройки, для которых собирается отдельный сервер.
 #[derive(Debug, PartialEq, Eq)]
 struct Variant {
     access: AccessLevel,
@@ -281,10 +325,64 @@ struct Variant {
     google_token: GoogleToken,
 }
 
+impl Variant {
+    /// Настройки токена; без своих наборов — наборы сервера. Неизвестный набор — ошибка.
+    fn new(client: &HttpClient, base: &ServerOptions) -> anyhow::Result<Self> {
+        let toolsets = match &client.toolsets {
+            None => base.toolsets.clone(),
+            Some(names) => Some(
+                toolsets(names)
+                    .and_then(|names| names.ok_or_else(|| anyhow!("`toolsets` has no names")))
+                    .with_context(|| format!("token `{}`", client.name))?,
+            ),
+        };
+        Ok(Self {
+            access: api_level(client.access),
+            toolsets,
+            google_token: GoogleToken::of(client),
+        })
+    }
+
+    fn server(&self, base: &Setup) -> anyhow::Result<PlayConsoleServer> {
+        let client_google_token = self.google_token == GoogleToken::Client;
+        let mut config = base.config.clone();
+        if client_google_token {
+            // Токены сервера такому клиенту недоступны ни для одного сервиса (и для
+            // Firebase App Distribution): без токена из запроса вызов API завершается
+            // ошибкой «нет учётных данных», а не уходит с ключом сервера. Токен клиента
+            // один на все API: для Firebase он должен включать область cloud-platform.
+            config.clear_tokens();
+        }
+        Setup {
+            options: ServerOptions {
+                max_access: self.access,
+                toolsets: self.toolsets.clone(),
+                http: Some(HttpMode {
+                    client_google_token,
+                }),
+                ..base.options.clone()
+            },
+            files: base.files.clone(),
+            config,
+            transfer_timeout: base.transfer_timeout,
+            vault: Arc::clone(&base.vault),
+        }
+        .server()
+    }
+}
+
 /// Токены доступа и серверы клиентов (индекс сервера — номер токена).
 pub struct Clients {
     tokens: AccessTokens,
-    servers: Vec<PlayConsoleServer>,
+    servers: Vec<ClientServer>,
+}
+
+/// Сервер одного токена доступа.
+struct ClientServer {
+    /// Имя токена из файла, для логов.
+    name: String,
+    google_token: GoogleToken,
+    server: PlayConsoleServer,
 }
 
 /// Секреты составных инструментов в HTTP-режиме не сохраняются: системного хранилища в
@@ -303,7 +401,7 @@ impl SecretVault for NoVault {
     }
 }
 
-/// Разрешённые `Host`: loopback-имена, конкретный адрес из `--listen` и `--allowed-host`.
+/// Разрешённые `Host`: loopback-имена, конкретный адрес из `listen` и `allowed_hosts` файла.
 pub fn allowed_hosts(listen: SocketAddr, extra: &[String]) -> Vec<String> {
     let mut hosts: Vec<String> = LOOPBACK_HOSTS.iter().map(|h| (*h).to_owned()).collect();
     let ip = listen.ip();
@@ -352,19 +450,21 @@ pub fn router(clients: Clients, options: &HttpOptions, cancel: CancellationToken
         .route(MCP_PATH, any(mcp).with_state(app))
 }
 
-/// Запуск из `serve --http`: настройки, серверы токенов, ожидание SIGINT/SIGTERM.
-pub async fn run_from_args(args: &ServeArgs) -> anyhow::Result<()> {
-    // Каталог профилей нужен для ключа из системного хранилища и настроек профиля; с
-    // `--key-file` в контейнере его может не быть.
-    let repo = match ProfileRepo::open_default() {
-        Ok(repo) => Some(repo),
-        Err(err) if args.key_file.is_some() => {
-            tracing::debug!(error = %err, "каталог профилей недоступен, настройки профиля пустые");
-            None
-        }
-        Err(err) => return Err(err),
-    };
-    let setup = HttpSetup::load(args, &play_console_api::auth::KeyringStore, repo.as_ref())?;
+/// Запуск из `serve --http-config`: настройки, серверы токенов, ожидание SIGINT/SIGTERM.
+pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
+    let file = HttpFile::load(path, &HTTP_SPEC)?;
+    let start = || format!("cannot start with the HTTP config {}", path.display());
+    init_logging(file.config.limits.log_level.as_deref()).with_context(start)?;
+    // Каталог профилей нужен для учётных данных профиля; в контейнере его может не быть.
+    let repo = ProfileRepo::open_default()
+        .inspect_err(|err| tracing::debug!(error = %err, "каталог профилей недоступен"))
+        .ok();
+    let approvals = approval::platform_store(EXE_STEM);
+    let setup = HttpSetup::load(file, &KeyringStore, repo.as_ref(), approvals.as_deref())
+        .with_context(start)?;
+    if let Some(warning) = &setup.warning {
+        eprintln!("play-console-mcp: {warning}");
+    }
     tracing::info!(
         tokens = ?setup.tokens,
         access = access_name(setup.base.options.max_access),
@@ -373,7 +473,7 @@ pub async fn run_from_args(args: &ServeArgs) -> anyhow::Result<()> {
     );
     let listen = setup.listen;
     let http = setup.http.clone();
-    let clients = setup.clients()?;
+    let clients = setup.clients().with_context(start)?;
     run(clients, listen, http).await
 }
 
@@ -458,7 +558,7 @@ async fn health() -> Response {
 
 /// `/mcp`: проверки до MCP, затем запрос уходит серверу токена.
 async fn mcp(State(app): State<Arc<App>>, mut request: Request) -> Response {
-    let (index, google) = match check_request(&app, request.headers()) {
+    let (client, google) = match check_request(&app, request.headers()) {
         Ok(checked) => checked,
         Err(rejection) => {
             tracing::debug!(?rejection, "запрос к MCP отклонён до обработки");
@@ -468,15 +568,10 @@ async fn mcp(State(app): State<Arc<App>>, mut request: Request) -> Response {
     let headers = request.headers_mut();
     headers.remove(AUTHORIZATION);
     headers.remove(GOOGLE_TOKEN_HEADER);
-    let Some(server) = app.clients.servers.get(index) else {
-        return reject(Rejection::TokenUnknown);
-    };
-    if let Some(client) = app.clients.tokens.clients().nth(index) {
-        tracing::debug!(client = %client.name, method = %request.method(), "запрос MCP");
-    }
+    tracing::debug!(client = %client.name, method = %request.method(), "запрос MCP");
     let server = match google {
-        Some(token) => server.with_api_tokens(Arc::new(token)),
-        None => server.clone(),
+        Some(token) => client.server.with_api_tokens(Arc::new(token)),
+        None => client.server.clone(),
     };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -500,24 +595,19 @@ enum Rejection {
     GoogleTokenUnexpected,
 }
 
-/// Номер токена доступа и, для `google_token = "client"`, access token Google запроса.
-fn check_request(
-    app: &App,
+/// Сервер токена доступа и, для `google_token = "client"`, access token Google запроса.
+fn check_request<'a>(
+    app: &'a App,
     headers: &HeaderMap,
-) -> Result<(usize, Option<StaticToken>), Rejection> {
+) -> Result<(&'a ClientServer, Option<StaticToken>), Rejection> {
     check_host(headers, &app.allowed_hosts)?;
     check_origin(headers, &app.allowed_origins)?;
     let token = bearer_token(headers)?;
-    let index = app
-        .clients
-        .tokens
-        .find(token)
-        .ok_or(Rejection::TokenUnknown)?;
     let client = app
         .clients
         .tokens
-        .clients()
-        .nth(index)
+        .find(token)
+        .and_then(|index| app.clients.servers.get(index))
         .ok_or(Rejection::TokenUnknown)?;
     let google = single_header(headers, &GOOGLE_TOKEN_HEADER)
         .map_err(|()| Rejection::GoogleTokenMalformed)?;
@@ -541,7 +631,7 @@ fn check_request(
             Some(StaticToken::new(value))
         }
     };
-    Ok((index, google))
+    Ok((client, google))
 }
 
 /// Токен доступа из единственного заголовка `Authorization: Bearer <токен>`.
@@ -688,14 +778,14 @@ fn reject(rejection: Rejection) -> Response {
         Rejection::HostNotAllowed => (
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Host header is not allowed: start the server with --allowed-host <name> for this \
-             name",
+            "Host header is not allowed: the server operator can add this name to \
+             `allowed_hosts` in the HTTP config file",
         ),
         Rejection::OriginNotAllowed => (
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Origin header is not allowed: start the server with --allowed-origin <origin> for \
-             this browser client",
+            "Origin header is not allowed: the server operator can add it to \
+             `allowed_origins` in the HTTP config file for this browser client",
         ),
         Rejection::TokenMissing => (
             StatusCode::UNAUTHORIZED,

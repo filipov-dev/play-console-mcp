@@ -10,7 +10,7 @@
 //! - рабочий каталог процесса сервера (stdio-клиенты запускают сервер в каталоге проекта),
 //!   если это не корень файловой системы и не домашний каталог — они слишком широкие;
 //! - системный временный каталог;
-//! - дополнительные каталоги (`allow_path` профиля после сужения флагами `--allow-path`).
+//! - дополнительные каталоги (`allow_path` профиля или файла настроек HTTP-режима).
 //!
 //! Временный каталог разрешён, чтобы работали подготовленные там файлы и скачивание во
 //! временные файлы; он общий для всех программ пользователя, поэтому это отмечено в `--help`
@@ -69,7 +69,7 @@ pub const LOCAL_FILES_DISABLED: &str =
 impl FilePolicy {
     /// Политика с корнями по умолчанию (рабочий каталог и временный каталог) и `extra`.
     ///
-    /// Каталоги из `extra` должны существовать: опечатка в `--allow-path` — ошибка запуска.
+    /// Каталоги из `extra` должны существовать: опечатка в `allow_path` — ошибка запуска.
     /// Недоступные корни по умолчанию пропускаются с предупреждением в лог.
     pub fn with_defaults(extra: &[PathBuf]) -> Result<Self, FilePolicyError> {
         let cwd = std::env::current_dir().ok();
@@ -298,7 +298,8 @@ impl FilePolicy {
         }
         Err(FilePolicyError(format!(
             "`{original}` is outside the allowed directories ({}); the user can allow more \
-             directories for the server's profile (`allow_path`, set with `play-console-mcp ui`)",
+             directories for the server's profile in `play-console-mcp ui` (in HTTP mode: \
+             `allow_path` in the HTTP config file of the server)",
             self.describe_roots()
         )))
     }

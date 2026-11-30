@@ -7,7 +7,7 @@
 //! инструмента этой операции:
 //!
 //! - уровень доступа — уровень операции; инструмент выше уровня сервера не регистрируется
-//!   (вызов объясняет, какой флаг нужен), наборы инструментов (`--toolsets`) его не
+//!   (вызов объясняет, что его включает), наборы инструментов его не
 //!   ограничивают;
 //! - запрос собирает тот же [`crate::request::build_request`]: неизвестные аргументы
 //!   отклоняются, ответ проходит ту же постобработку;
@@ -22,7 +22,7 @@
 //! Имя не должно совпадать со встроенными инструментами (всеми операциями, а не только
 //! зарегистрированными, `api_request`, `api_search`, инструментами динамических наборов и
 //! именами из `reserved` — составными инструментами) и с другими пользовательскими
-//! инструментами: смысл файла не зависит от флагов сервера.
+//! инструментами: смысл файла не зависит от настроек сервера.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -105,8 +105,7 @@ impl CustomTool {
         let Some(operation) = find(operation_name) else {
             return Err(fail(format!(
                 "unknown operation `{operation_name}`; use a tool name of a Google Play API \
-                 operation, e.g. `list_reviews` (see `play-console-mcp tools list --toolsets \
-                 all --allow-destructive` or `api_search`)"
+                 operation, e.g. `list_reviews` (find it with `api_search`)"
             )));
         };
         if takes_local_file(operation) {
@@ -268,7 +267,7 @@ impl CustomTool {
 /// Проверяет набор пользовательских инструментов: имена уникальны и не совпадают со
 /// встроенными и с `reserved` (составными инструментами). Встроенные имена берутся из всей
 /// таблицы операций, а не только из зарегистрированных, чтобы смысл файла не зависел от
-/// флагов доступа и наборов.
+/// прав и наборов.
 pub fn check_names(tools: &[CustomTool], reserved: &[&str]) -> Result<(), String> {
     let builtin: HashSet<&str> = operations()
         .iter()

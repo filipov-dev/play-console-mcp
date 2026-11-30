@@ -187,8 +187,9 @@ const PACKAGE_NAME: PromptArg = PromptArg {
 const ACCESS_NOTE: &str = "If a tool below is not available, the server may run with dynamic \
 toolsets: call `list_toolsets` and turn on the needed toolsets with `enable_toolset`. A tool \
 above the server's access level is not registered: tell the user which access it needs (write \
-or destructive, set for the server's profile with `play-console-mcp ui`) instead of working \
-around it with `api_request`.";
+or destructive, which the user can allow for the server's profile in `play-console-mcp ui`, or \
+in HTTP mode in the HTTP config file of the server) instead of working around it with \
+`api_request`.";
 
 const EDIT_NOTE: &str = "Google Play keeps one active edit per app: opening an edit discards \
 an uncommitted edit that another tool or a person in Play Console is working on, so do not run \
@@ -196,7 +197,7 @@ edit tools for the same app in parallel and warn the user if someone may be edit
 Play Console.";
 
 const FILES_NOTE: &str = "Tools that read or write local files work only inside the \
-directories the server allows (the extra directories of its profile); existing files are never \
+directories the server allows (extra directories are a setting of its profile or, in HTTP mode, of its HTTP config file); existing files are never \
 overwritten.";
 
 // ---------------------------------------------------------------------------------------
@@ -806,7 +807,7 @@ mod tests {
         ]
     }
 
-    /// Слова в обратных кавычках, похожие на имена инструментов (флаги `--...` не берутся).
+    /// Слова в обратных кавычках, похожие на имена инструментов (параметры `--...` не берутся).
     fn backticked(text: &str) -> Vec<(String, String)> {
         let parts: Vec<&str> = text.split('`').collect();
         parts

@@ -217,7 +217,7 @@ async fn enabled_toolsets_respect_the_access_level() {
         assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
     }
 
-    // Вызов инструмента выше уровня объясняет, какой флаг нужен (его даёт только пользователь).
+    // Вызов инструмента выше уровня объясняет, какой доступ нужен (его даёт только пользователь).
     let result = call(
         &client,
         "commit_edit",
@@ -255,7 +255,7 @@ async fn enabled_toolsets_respect_the_access_level() {
 }
 
 #[tokio::test]
-async fn toolsets_from_flags_are_enabled_at_start() {
+async fn chosen_toolsets_are_enabled_at_start() {
     let api = MockServer::start().await;
     let server = server(
         &api.uri(),
@@ -402,7 +402,7 @@ async fn custom_tools_are_registered_from_start() {
     expected.push("main_review".to_owned());
     expected.sort();
     assert_eq!(names(&server), expected);
-    // Выше уровня доступа — не зарегистрирован, вызов объясняет, какой флаг нужен.
+    // Выше уровня доступа — не зарегистрирован, вызов объясняет, какой доступ нужен.
     let result = server.call("open_edit", args(json!({}))).await.unwrap();
     assert_eq!(result.is_error, Some(true));
     assert!(

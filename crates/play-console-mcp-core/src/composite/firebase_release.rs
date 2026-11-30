@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 
 use super::media::{self, Artifact, read_path, required_str, upload_summary};
 use super::{CompositeTool, Context, ToolError, ToolFuture, endpoint};
+use crate::registry::access_hint;
 
 const UPLOAD: &str = "firebaseappdistribution.media.upload";
 const GET_OPERATION: &str = "firebaseappdistribution.projects.apps.releases.operations.get";
@@ -363,12 +364,13 @@ async fn upload_release(ctx: &Context, args: Value) -> Result<Value, ToolError> 
             json!({
                 "distributed": false,
                 "to": recipients,
-                "reason": "Distributing a release emails the testers, which needs a server \
-                    with destructive access. The release was uploaded but nobody was notified. \
-                    Ask the user to allow `destructive` access for the server's profile \
-                    (`play-console-mcp ui`) and restart the MCP client, then call \
-                    distribute_firebase_release with this release name, or to distribute it \
-                    in the Firebase console."
+                "reason": format!(
+                    "Distributing a release emails the testers, which needs a server with \
+                     destructive access. The release was uploaded but nobody was notified. Ask \
+                     the user to {}, then call distribute_firebase_release with this release \
+                     name, or to distribute it in the Firebase console.",
+                    access_hint(AccessLevel::Destructive)
+                )
             })
         };
         output.insert("distribution".into(), distribution);

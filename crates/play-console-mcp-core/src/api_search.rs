@@ -254,8 +254,9 @@ pub fn api_search_tool() -> Tool {
         "Search all Google Play API operations by words in English or Russian (tool names, \
          summaries, paths, toolsets), including tools that are not enabled on this server and \
          operations without a tool. Each result says whether it can be called here and, if \
-         not, why and which flag, toolset or `api_request` call to use. Pass `tool_name` to get \
-         the full description and argument schema of one tool. Does not call the API.",
+         not, why and what to do: which toolset or setting enables it, or which `api_request` \
+         call to use. Pass `tool_name` to get the full description and argument schema of one \
+         tool. Does not call the API.",
         Arc::new(schema),
     );
     tool.title = Some("Search Google Play API operations".to_owned());
@@ -806,7 +807,7 @@ mod tests {
             .unwrap();
         assert!(
             status.contains("toolset `subscriptions`")
-                && status.contains("--toolsets")
+                && status.contains("`play-console-mcp ui`")
                 && status.contains("api_request"),
             "{status}"
         );

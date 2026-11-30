@@ -34,6 +34,7 @@ use play_console_api::{
 use serde_json::{Map, Value, json};
 
 use super::{Context, ToolError, endpoint};
+use crate::registry::access_hint;
 
 /// `operationId` открытия edit.
 pub const INSERT: &str = "androidpublisher.edits.insert";
@@ -235,8 +236,8 @@ where
     if !ctx.access.allows(AccessLevel::Write) {
         return Err(ToolError::new(format!(
             "changing `{package}` needs an edit, and this server is read-only; ask the user \
-             to allow `write` access for the server's profile with `play-console-mcp ui` and \
-             restart the MCP client"
+             to {}",
+            access_hint(AccessLevel::Write)
         )));
     }
 
@@ -271,13 +272,13 @@ where
             format!(
                 "The edit `{id}` is validated but was not committed: committing publishes the \
                  changes on Google Play, and this server runs without destructive access. \
-                 The changes are not live. To publish them, ask the user to allow \
-                 `destructive` access for the server's profile (`play-console-mcp ui`) and \
-                 restart the MCP client, then call `commit_edit` with packageName \
+                 The changes are not live. To publish them, ask the user to {hint}, \
+                 then call `commit_edit` with packageName \
                  `{package}` and editId `{id}`. The edit expires {expiry}; opening another \
                  edit for this app (with any tool or in Play Console) discards it.",
                 id = edit.id,
                 expiry = edit.expiry(),
+                hint = access_hint(AccessLevel::Destructive),
             )
         } else {
             format!(

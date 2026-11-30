@@ -1,44 +1,40 @@
-//! `play-console-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http`,
+//! `play-console-mcp serve` — запуск MCP-сервера через stdio или HTTP (`--http-config`,
 //! [`http_server`]: ключ на стороне сервера, клиенты приходят с токенами доступа).
 //!
 //! stdout занят протоколом MCP, всё остальное (логи, ошибки запуска) — только в stderr.
 //! Ошибка запуска (нет ключа, хранилище недоступно, неизвестный набор) возвращается до
 //! начала протокола: в stdout ничего не пишется, код выхода ненулевой.
 //!
-//! Права (уровень доступа и каталоги `allow_path`) — из настроек профиля; флаги командной
-//! строки их только сужают, на macOS права сверх чтения ещё и должны быть одобрены
-//! владельцем ([`mcp_kit::approval`]). В HTTP-режиме флаги по-прежнему задают потолок прав
-//! сервера для токенов доступа (настройка оператора, см. [`http_server`]). Наборы: флаги,
-//! иначе профиль, иначе по умолчанию. Учётные данные — только из профиля (ключ
-//! сервисного аккаунта и вход через OAuth-клиент — из системного хранилища, gcloud
-//! impersonation — через gcloud);
+//! Все настройки сервера через stdio — из профиля ([`ServeSettings`]): права (на macOS — в
+//! пределах одобренных владельцем, [`mcp_kit::approval`]), наборы, файлы пользовательских
+//! инструментов, таймаут, предел ответа и логи. Меняет их только `play-console-mcp ui`.
+//! HTTP-режим настраивается своим файлом (см. [`http_server`]). Учётные данные — только из
+//! профиля (ключ сервисного аккаунта и вход через OAuth-клиент — из системного хранилища,
+//! gcloud impersonation — через gcloud);
 //! access token выпускается лениво, при первом запросе к API, поэтому запуск и
 //! `initialize`/`tools/list` обходятся без сети и без запуска gcloud.
 //!
-//! Пользовательские инструменты (`tools.toml` рядом с `profiles.toml` и `--tools-file`)
-//! загружаются и проверяются до начала протокола. Фильтры `jq` выполняются в дочернем
-//! процессе этого же бинарника ([`crate::cli::jq_worker`]).
+//! Пользовательские инструменты (`tools.toml` рядом с `profiles.toml` и файлы
+//! `tools_file`) загружаются и проверяются до начала протокола. Фильтры `jq` выполняются в
+//! дочернем процессе этого же бинарника ([`crate::cli::jq_worker`]).
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalState, ApprovalStore, Resolved};
-use mcp_kit::{AccessRequest, ProfileAccess};
+use mcp_kit::approval::{self, ApprovalState, ApprovalStore};
+use mcp_kit::settings::ProfileConfig;
 use play_console_api::AccessLevel;
-use play_console_api::auth::{KEYRING_SERVICE, KeyStore, KeyringStore, KeyringVault};
+use play_console_api::auth::{KeyStore, KeyringStore, KeyringVault};
 use play_console_api::executor::{ApiClient, ClientConfig};
 use play_console_api::external::ExternalClient;
-use play_console_api::key::mask_email;
 use play_console_api::oauth::SCOPES;
 use play_console_mcp_core::composite::SecretVault;
 use play_console_mcp_core::server::PROCESSING_INPUT_LIMIT;
 use play_console_mcp_core::{
-    ALL_TOOLSETS, FilePolicy, PlayConsoleServer, ServerOptions, Services, ToolRegistry,
-    access_name, normalize_toolsets,
+    FilePolicy, PlayConsoleServer, ServerOptions, Services, ToolRegistry, normalize_toolsets,
 };
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
@@ -48,52 +44,43 @@ use crate::cli::{jq_worker, tools};
 use crate::clients::EXE_STEM;
 use crate::credentials::{service_token_sources, token_source};
 use crate::profiles::{
-    DEFAULT_PROFILE, PROFILE_ENV, ProfileKind, ProfileRepo, ProfileSettings, load_profile_with,
-    validate_profile_name,
+    DEFAULT_PROFILE, PROFILE_ENV, ProfileRepo, ProfileSettings, load_credentials,
 };
-use crate::ui::{TerminalUi, Ui};
 
-mod access_tokens;
 mod http_server;
 mod key_file;
 
-/// Таймаут запроса к API по умолчанию, секунды.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
-/// Лимит ответа, возвращаемого агенту, по умолчанию: 256 KiB.
-pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Нижняя граница таймаута передачи файлов (загрузка сборок, скачивание отчётов), секунды:
 /// большие файлы не укладываются в таймаут обычного запроса.
 pub const MIN_TRANSFER_TIMEOUT_SECS: u64 = 300;
-/// Уровень логов в stderr, если не задан ни `--log-level`, ни `RUST_LOG`.
+/// Уровень логов в stderr, если не задан ни в настройках (`log_level`), ни в `RUST_LOG`.
 const DEFAULT_LOG_LEVEL: &str = "warn";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = "\
-Access: the access level and the extra directories (allow_path) are settings of the profile; \
-change them with `play-console-mcp ui`. Write access registers tools that change data \
-(including changes inside an open edit); destructive access also registers tools that publish \
-to users, affect money or delete data (committing an edit, rollouts, refunds, prices, users and \
-permissions, replies to reviews). --allow-write, --allow-destructive and --allow-path can only \
-narrow the access of the profile: asking for more than the profile allows is an error. On \
-macOS, access above read-only takes effect only after the owner approved it on this Mac \
-(`play-console-mcp ui` asks for Touch ID or the macOS password); without the approval the \
-server runs read-only and says so in stderr. --allow-destructive implies --allow-write. In \
-HTTP mode (below) the flags still set the access ceiling of the server for its access tokens.
+Settings: the access level, the extra directories (allow_path), toolsets, custom tools files, \
+the request timeout, the response limit and the log level are settings of the profile; change \
+them with `play-console-mcp ui` (tab 2, Settings) and restart the MCP client. \
+`play-console-mcp auth status` shows the settings in effect.
 
-Toolsets: --toolsets given on the command line wins; without it the toolsets saved for the \
-profile are used, otherwise the default toolsets: apps, releases, reviews, vitals. Use \
---toolsets all for every toolset; `play-console-mcp toolsets` lists them with tool counts. \
-Tools above the access level are not registered at all: calling them explains which access \
-enables them.
+Access: read-only by default. Write access registers tools that change data (including \
+changes inside an open edit); destructive access also registers tools that publish to users, \
+affect money or delete data (committing an edit, rollouts, refunds, prices, users and \
+permissions, replies to reviews). On macOS, access above read-only takes effect only after the \
+owner approved it on this Mac (`play-console-mcp ui` asks for Touch ID or the macOS password); \
+without the approval the server runs read-only and says so in stderr. Tools above the access \
+level are not registered at all: calling them explains which access they need.
 
-Dynamic toolsets: with --dynamic-toolsets (or `dynamic_toolsets = true` in the profile) the \
-server starts with only `api_search`, `api_request`, `list_toolsets`, `enable_toolset` and \
-`disable_toolset` (plus the toolsets of --toolsets and custom tools); the agent enables the \
-toolsets it needs, and the client is notified that the tool list changed. The access level \
-does not change: enabled toolsets get only the tools the access allows.
+Toolsets: without a choice in the profile the default toolsets are enabled: apps, releases, \
+reviews, vitals; `play-console-mcp toolsets` lists all of them with tool counts. With toolsets \
+on demand the server starts with only `api_search`, `api_request`, `list_toolsets`, \
+`enable_toolset` and `disable_toolset` (plus the toolsets chosen in the profile and custom \
+tools); the agent enables the toolsets it needs, and the client is notified that the tool list \
+changed. The access level does not change: enabled toolsets get only the tools the access \
+allows.
 
 Custom tools: the file tools.toml next to profiles.toml (~/.config/play-console-mcp/tools.toml) \
-is always read when it exists; --tools-file adds more files. Each custom tool calls one \
+is always read when it exists; the profile can add more files. Each custom tool calls one \
 operation with fixed arguments and an optional `jq` filter; see `play-console-mcp tools check \
 --help` for the format.
 
@@ -103,13 +90,13 @@ gcloud prints short-lived tokens and no key exists, or your own Google account t
 OAuth client (`auth login --oauth-client`), whose refresh token is in the system keychain; \
 set them up with `play-console-mcp auth login`. Credentials are never read from environment \
 variables, GOOGLE_APPLICATION_CREDENTIALS, gcloud files or command-line arguments (the only \
-exception is --key-file of HTTP mode, below). Access tokens are requested on the first API \
+exception is `key_file` of HTTP mode, below). Access tokens are requested on the first API \
 call and kept in memory only, so starting the server needs no network.
 
 Responses: tools return the JSON response of the Google API. When there is a next page, the \
 response is wrapped as {\"result\", \"pagination\": {\"next_page_token\", \"pass_as\"}}. \
 Tools with a JSON response and `api_request` take an optional `jq` filter (jaq dialect), run \
-in a separate process with an empty environment and a timeout. --max-response-bytes limits \
+in a separate process with an empty environment and a timeout. The response limit applies to \
 the text returned to the agent (after the filter). Values that look like credentials \
 (private keys, tokens, signed URLs, upload session URLs) are replaced with \"[redacted]\" in \
 every response and error, and a note says so.
@@ -117,179 +104,59 @@ every response and error, and a note says so.
 Local files: file arguments of tools (`file` of upload tools such as upload_edit_bundle, \
 `save_to` of download tools and of api_request, files of composite tools such as \
 bundle_upload) must be inside the server's working directory (unless it is the filesystem \
-root or the home directory), the system temp directory, or an extra directory of the profile \
-(allow_path; --allow-path narrows them). The temp directory is allowed for scratch files and downloads; other programs \
-share it, so keep nothing private there. Paths are checked after resolving `..` and symbolic \
-links: a link that leads outside these directories is rejected, and existing files are never \
-overwritten.
+root or the home directory), the system temp directory, or an extra directory of the profile. \
+The temp directory is allowed for scratch files and downloads; other programs share it, so \
+keep nothing private there. Paths are checked after resolving `..` and symbolic links: a link \
+that leads outside these directories is rejected, and existing files are never overwritten.
 
-Logs go to stderr only (stdout carries the MCP protocol). The level comes from --log-level, \
-otherwise from RUST_LOG, otherwise `warn`.
+Logs go to stderr only (stdout carries the MCP protocol). The level comes from the log level \
+of the settings, otherwise from RUST_LOG, otherwise `warn`.
 
-HTTP mode (--http): the server listens on --listen (default 127.0.0.1:8768) and serves MCP at \
-/mcp (Streamable HTTP, stateless, JSON responses) and a health check at /health. The service \
-account key stays on the server: it comes from the system keychain of --profile or, in a \
-container, from --key-file (a Docker or Kubernetes secret readable only by its owner, mode \
-0600 or 0400). Clients send an access token in `Authorization: Bearer <token>`; \
---access-tokens names a TOML file with the SHA-256 of every token and its access level and \
-toolsets ([[tokens]] with name, sha256, access = read|write|destructive, toolsets, \
-google_token = server|client). A token's access cannot exceed --allow-write or \
---allow-destructive of the server; tokens without toolsets get --toolsets. With google_token = \
-\"client\" the client sends its own Google access token in X-Google-Access-Token, and the \
-server uses it for that request only. Requests without a known token get HTTP 401. File tools \
-work only with server directories given with --allow-path and are not registered without \
-it; custom tools come only from --tools-file. Requests must use a loopback Host, the \
---listen address or an --allowed-host; browser requests are rejected unless their Origin is \
-allowed with --allowed-origin. Outside loopback, put the server behind a TLS reverse proxy.")]
+HTTP mode (--http-config): all settings come from the TOML file, and settings of a profile \
+(access, toolsets, limits, custom tools, logs) are not used. The server listens on `listen` \
+(default 127.0.0.1:8768) and serves MCP at /mcp (Streamable HTTP, stateless, JSON responses) \
+and a health check at /health. Fields of the file: listen, allowed_hosts, allowed_origins, \
+max_request_bytes (default 1048576), access (read, write or destructive; default read), \
+toolsets, tools_file, allow_path, timeout, max_response_bytes, log_level, profile, key_file \
+and [[tokens]]. The credentials stay on the server: they come from `profile` (default \
+`default`) or, in a container, from `key_file` (a service account key, for example a Docker or \
+Kubernetes secret, readable only by its owner, mode 0600 or 0400). With the credentials of a \
+profile, the access and directories of the file must also be allowed for the profile and, on \
+macOS, approved. Clients send an access token in `Authorization: Bearer <token>`; every \
+[[tokens]] entry has name, sha256 (the SHA-256 of the token), access (not above the access of \
+the file; default read), toolsets (default: those of the file) and google_token = server or \
+client. With google_token = \"client\" the client sends its own Google access token in \
+X-Google-Access-Token, and the server uses it for that request only. Requests without a known \
+token get HTTP 401. File tools work only with the server directories of allow_path and are not \
+registered without them. Requests must use a loopback Host, the `listen` address or one of \
+allowed_hosts (a name for any port, or name:port); browser requests are rejected unless their \
+Origin is in allowed_origins. Outside loopback, put the server behind a TLS reverse proxy.")]
 pub struct ServeArgs {
-    /// Profile with the service account key [default: default].
+    /// Profile with the credentials and the settings [default: default].
     #[arg(long, env = PROFILE_ENV)]
     pub profile: Option<String>,
-    /// Limit the access to write: tools that create or change data, including changes
-    /// inside an open edit (the profile must allow it). With --http: the access ceiling of
-    /// the server.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Limit the access to destructive: also tools that publish to users, affect money or
-    /// delete data (the profile must allow it; implies --allow-write). With --http: the
-    /// access ceiling of the server.
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable, or `all` [default: apps,releases,reviews,vitals].
-    /// With --dynamic-toolsets: the toolsets enabled at start [default: none].
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Load toolsets on demand: start with only the search, request and toolset tools, and
-    /// let the agent enable toolsets with `enable_toolset`. Not available with --http.
-    #[arg(long, conflicts_with = "http")]
-    pub dynamic_toolsets: bool,
-    /// Additional custom tools file (same format as ~/.config/play-console-mcp/tools.toml).
-    /// Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
-    /// Limit the extra directories of the profile to this one (it must be inside a
-    /// directory of the profile). Repeatable. With --http: a server directory for file tools.
-    #[arg(long, value_name = "DIR")]
-    pub allow_path: Vec<PathBuf>,
-    /// Timeout of one API request, in seconds (file transfers get at least 300).
-    #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECS)]
-    pub timeout: u64,
-    /// Maximum size of a tool result returned to the agent; larger results are an error.
-    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MAX_RESPONSE_BYTES)]
-    pub max_response_bytes: usize,
-    /// Log level or filter for stderr, e.g. `info` or `play_console_mcp_core=debug`.
-    #[arg(long, value_name = "LEVEL")]
-    pub log_level: Option<String>,
-    /// Print the effective profile, access level and toolsets, then exit without starting
-    /// the server (no network). Not available with --http.
-    #[arg(long, conflicts_with = "http")]
-    pub status: bool,
-    /// Serve MCP over HTTP instead of stdio; clients authenticate with access tokens and the
-    /// service account key stays on the server.
-    #[arg(long)]
-    pub http: bool,
-    /// Address and port to listen on in HTTP mode [default: 127.0.0.1:8768].
-    #[arg(long, value_name = "IP:PORT", requires = "http")]
-    pub listen: Option<SocketAddr>,
-    /// HTTP mode: TOML file with the SHA-256 hashes, access levels and toolsets of the
-    /// clients' access tokens. Required with --http.
-    #[arg(long, value_name = "PATH", requires = "http")]
-    pub access_tokens: Option<PathBuf>,
-    /// HTTP mode: read the service account key from this file (a Docker or Kubernetes
-    /// secret, mode 0600 or 0400) instead of the system keychain of the profile.
-    #[arg(long, value_name = "PATH", requires = "http")]
-    pub key_file: Option<PathBuf>,
-    /// Extra allowed Host header value in HTTP mode: a name (any port) or name:port.
-    /// Repeatable. Loopback names and the --listen address are always allowed.
-    #[arg(long, value_name = "HOST", requires = "http")]
-    pub allowed_host: Vec<String>,
-    /// Browser Origin allowed in HTTP mode, e.g. http://localhost:6274 (`:*` for any port).
-    /// Repeatable. Requests without an Origin header are always allowed.
-    #[arg(long, value_name = "ORIGIN", requires = "http")]
-    pub allowed_origin: Vec<String>,
-    /// Maximum size of an MCP request body in HTTP mode; larger requests get HTTP 413
-    /// [default: 1048576].
-    #[arg(long, value_name = "BYTES", requires = "http")]
-    pub max_request_bytes: Option<usize>,
-}
-
-impl ServeArgs {
-    /// Аргументы `serve` через stdio без флагов: с ними `call` и `ui` собирают сервер так
-    /// же, как его запускает клиент.
-    pub fn stdio(profile: Option<String>) -> Self {
-        Self {
-            profile,
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
-            dynamic_toolsets: false,
-            tools_file: Vec::new(),
-            allow_path: Vec::new(),
-            timeout: DEFAULT_TIMEOUT_SECS,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            log_level: None,
-            status: false,
-            http: false,
-            listen: None,
-            access_tokens: None,
-            key_file: None,
-            allowed_host: Vec::new(),
-            allowed_origin: Vec::new(),
-            max_request_bytes: None,
-        }
-    }
-
-    fn profile(&self) -> &str {
-        self.profile.as_deref().unwrap_or(DEFAULT_PROFILE)
-    }
-
-    /// Что просят флаги доступа.
-    fn access_request(&self) -> AccessRequest {
-        AccessRequest::from_flags(
-            self.allow_write,
-            self.allow_destructive,
-            self.allow_path.clone(),
-        )
-    }
-
-    /// Проверка аргументов до обращения к хранилищу.
-    fn validate(&self) -> anyhow::Result<()> {
-        if self.timeout == 0 {
-            bail!("--timeout must be greater than 0");
-        }
-        if self.max_response_bytes == 0 {
-            bail!("--max-response-bytes must be greater than 0");
-        }
-        if self.max_request_bytes == Some(0) {
-            bail!("--max-request-bytes must be greater than 0");
-        }
-        // Неизвестный набор в флагах — ошибка до обращения к профилю и хранилищу ключей.
-        normalize_toolsets(&self.toolsets).map_err(|err| anyhow!(err))?;
-        validate_profile_name(self.profile())
-    }
+    /// Serve MCP over HTTP instead of stdio, with the settings from this TOML file. The
+    /// profile is a field of the file: do not combine with a profile.
+    #[arg(long, value_name = "FILE")]
+    pub http_config: Option<PathBuf>,
 }
 
 pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
-    init_logging(args.log_level.as_deref())?;
-    args.validate()?;
-    if args.http {
-        return http_server::run_from_args(&args).await;
+    if let Some(path) = &args.http_config {
+        if args.profile.is_some() {
+            bail!(
+                "--http-config cannot be used with --profile or {PROFILE_ENV}: name the \
+                 profile in the file (`profile = \"<name>\"`)"
+            );
+        }
+        return http_server::run_from_file(path).await;
     }
     let repo = ProfileRepo::open_default()?;
     let approvals = approval::platform_store(EXE_STEM);
-    if args.status {
-        return status(
-            &KeyringStore,
-            &repo,
-            approvals.as_deref(),
-            &args,
-            &mut TerminalUi,
-        );
-    }
-    let setup = Setup::load(&args, &KeyringStore, &repo, approvals.as_deref())?;
-    if let Some(warning) = &setup.warning {
-        eprintln!("play-console-mcp: {warning}");
-    }
+    let settings = ServeSettings::load(args.profile.as_deref(), &repo, approvals.as_deref())?;
+    settings.init_logging()?;
+    let setup = Setup::load(&settings, &KeyringStore, &repo)?;
+    settings.print_warning();
     tracing::info!(
         profile = %setup.options.profile.as_deref().unwrap_or_default(),
         access = ?setup.options.max_access,
@@ -307,22 +174,144 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Логи — только в stderr: stdout занят протоколом MCP.
-pub(crate) fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
-    let filter = match level {
-        Some(level) => EnvFilter::try_new(level)
-            .map_err(|err| anyhow!("invalid --log-level `{level}`: {err}"))?,
-        None => {
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_LEVEL))
+/// Фильтр логов: из настроек (`log_level`), иначе `RUST_LOG`, иначе [`DEFAULT_LOG_LEVEL`].
+fn log_filter(level: Option<&str>) -> anyhow::Result<EnvFilter> {
+    match level {
+        Some(level) => {
+            EnvFilter::try_new(level).map_err(|err| anyhow!("invalid `log_level` `{level}`: {err}"))
         }
-    };
+        None => {
+            Ok(EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_LEVEL)))
+        }
+    }
+}
+
+/// Логи — только в stderr: stdout занят протоколом MCP.
+fn init_logging(level: Option<&str>) -> anyhow::Result<()> {
     // Повторная инициализация (тесты) не ошибка: остаётся первый подписчик.
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(level)?)
         .try_init();
     Ok(())
+}
+
+/// Настройки профиля, с которыми работает сервер через stdio (`serve`, `call`, `ui`).
+pub struct ServeSettings {
+    pub name: String,
+    /// Профиль, как он записан в `profiles.toml`.
+    pub profile: ProfileSettings,
+    /// Настройки сервера; права — действующие: записанные в профиле и одобренные (macOS).
+    pub config: ProfileConfig,
+    pub approval: ApprovalState,
+    /// Предупреждение для stderr: права профиля урезаны до одобренных.
+    pub warning: Option<String>,
+}
+
+impl ServeSettings {
+    /// Читает настройки профиля; одобренные права — из `approvals` (`None` на платформах
+    /// без одобрения). Ключ не читается.
+    pub fn load(
+        profile: Option<&str>,
+        repo: &ProfileRepo,
+        approvals: Option<&dyn ApprovalStore>,
+    ) -> anyhow::Result<Self> {
+        let name = profile.unwrap_or(DEFAULT_PROFILE);
+        let profile = repo.settings(name)?;
+        let mut config = profile.config();
+        let verified = approval::verify(approvals, name, &config.access)
+            .with_context(|| settings_error(name))?;
+        let warning = verified.warning(EXE_STEM, name);
+        config.access = verified.effective;
+        Ok(Self {
+            name: name.to_owned(),
+            profile,
+            config,
+            approval: verified.state,
+            warning,
+        })
+    }
+
+    /// Настройки для `call` и `ui`: включать наборы по запросу там некому.
+    pub fn for_console(mut self) -> anyhow::Result<Self> {
+        // Наборы профиля проверяются, даже если их заменяют все наборы.
+        toolsets(&self.config.toolsets).with_context(|| settings_error(&self.name))?;
+        self.config.toolsets = self.config.console_toolsets();
+        self.config.dynamic_toolsets = false;
+        Ok(self)
+    }
+
+    /// Что `serve` соберёт из этих настроек; ошибка — почему он не запустится.
+    pub fn preview(&self, repo: &ProfileRepo) -> anyhow::Result<Preview> {
+        Preview::new(&self.config, repo).with_context(|| settings_error(&self.name))
+    }
+
+    /// Настраивает логи процесса.
+    pub fn init_logging(&self) -> anyhow::Result<()> {
+        init_logging(self.config.limits.log_level.as_deref())
+            .with_context(|| settings_error(&self.name))
+    }
+
+    /// Печатает предупреждение об урезанных правах в stderr.
+    pub fn print_warning(&self) {
+        if let Some(warning) = &self.warning {
+            eprintln!("play-console-mcp: {warning}");
+        }
+    }
+}
+
+/// Начало сообщения об ошибке в настройках профиля.
+fn settings_error(profile: &str) -> String {
+    format!("invalid settings of profile `{profile}` (change them with `play-console-mcp ui`)")
+}
+
+/// Наборы из настроек; пусто — наборы по умолчанию (`None`).
+fn toolsets(names: &[String]) -> anyhow::Result<Option<Vec<String>>> {
+    let toolsets = normalize_toolsets(names).map_err(|err| anyhow!(err))?;
+    Ok((!toolsets.is_empty()).then_some(toolsets))
+}
+
+/// Настройки ядра из общих настроек профиля или файла HTTP-режима. Неверная настройка —
+/// ошибка: файл могли изменить руками. `user_tools` — `tools.toml` пользователя.
+fn server_options(
+    config: &ProfileConfig,
+    user_tools: Option<&Path>,
+) -> anyhow::Result<ServerOptions> {
+    config.validate().map_err(|err| anyhow!(err))?;
+    Ok(ServerOptions {
+        max_access: api_level(config.access.level),
+        toolsets: toolsets(&config.toolsets)?,
+        dynamic_toolsets: config.dynamic_toolsets,
+        custom_tools: tools::load(user_tools, &config.tools_file)?,
+        jq: jq_worker::current_runner(),
+        ..ServerOptions::default()
+    })
+}
+
+/// Что сервер соберёт из настроек профиля.
+pub struct Preview {
+    pub options: ServerOptions,
+    pub registry: ToolRegistry,
+    pub files: FilePolicy,
+}
+
+impl Preview {
+    /// Проверяет настройки профиля так же, как запуск `serve`, но без сети, ключа и
+    /// одобрения. Права — из `config`, как есть.
+    pub fn new(config: &ProfileConfig, repo: &ProfileRepo) -> anyhow::Result<Self> {
+        log_filter(config.limits.log_level.as_deref())?;
+        let options = server_options(config, Some(&tools::user_tools_file(repo)))?;
+        let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
+        let files =
+            FilePolicy::with_defaults(&config.access.allow_path).map_err(|err| anyhow!(err))?;
+        Ok(Self {
+            options,
+            registry,
+            files,
+        })
+    }
 }
 
 /// Всё, что нужно для запуска сервера: настройки ядра, политика файлов, клиенты и хранилище
@@ -333,46 +322,50 @@ pub struct Setup {
     pub config: ClientConfig,
     pub transfer_timeout: Duration,
     pub vault: Arc<dyn SecretVault>,
-    /// Предупреждение для stderr: права профиля урезаны до одобренных (macOS).
-    pub warning: Option<String>,
 }
 
 impl Setup {
-    /// Читает профиль (ключ — из `store`, одобренные права — из `approvals`) и собирает
-    /// настройки сервера.
+    /// Собирает сервер из настроек профиля и его учётных данных (ключ — из `store`).
     pub fn load(
-        args: &ServeArgs,
+        settings: &ServeSettings,
         store: &dyn KeyStore,
         repo: &ProfileRepo,
-        approvals: Option<&dyn ApprovalStore>,
     ) -> anyhow::Result<Self> {
-        args.validate()?;
-        let profile_name = args.profile();
-        let profile = load_profile_with(repo, store, profile_name)
-            .with_context(|| format!("cannot load profile `{profile_name}`"))?;
-        let resolved = resolve_access(args, &profile.settings, approvals)?;
-        let files =
-            FilePolicy::with_defaults(&resolved.access.allow_path).map_err(|err| anyhow!(err))?;
-        let mut options = effective_options(args, &profile.settings, &resolved.access)?;
-        options.custom_tools = tools::load(Some(&tools::user_tools_file(repo)), &args.tools_file)?;
-        options.jq = jq_worker::current_runner();
+        let ServeSettings {
+            name,
+            profile,
+            config: saved,
+            ..
+        } = settings;
+        // Настройки проверяются до обращения к хранилищу ключей.
+        let options = server_options(saved, Some(&tools::user_tools_file(repo)))
+            .with_context(|| settings_error(name))?;
+        let files = FilePolicy::with_defaults(&saved.access.allow_path)
+            .map_err(|err| anyhow!(err))
+            .with_context(|| settings_error(name))?;
+        let credentials = load_credentials(profile, store, name)
+            .with_context(|| format!("cannot load profile `{name}`"))?;
         // Учётные данные уходят в источник токенов; токен выпускается при первом запросе.
-        let tokens = token_source(&profile.credentials, SCOPES)
+        let tokens = token_source(&credentials, SCOPES)
             .map_err(|err| anyhow!("cannot use the credentials of the profile: {err}"))?;
         let mut config = ClientConfig::new(Some(tokens))
             .map_err(|err| anyhow!("cannot configure the Google Play API client: {err}"))?;
         // Сервисы со своими областями (Firebase App Distribution — cloud-platform): свой
         // источник по тем же учётным данным, тоже ленивый.
-        config.service_tokens = service_token_sources(&profile.credentials);
-        config.timeout = Duration::from_secs(args.timeout);
-        config.max_response_bytes = args.max_response_bytes;
+        config.service_tokens = service_token_sources(&credentials);
+        config.timeout = Duration::from_secs(saved.limits.timeout_secs());
+        config.max_response_bytes = saved.limits.response_bytes();
         Ok(Self {
-            options,
+            options: ServerOptions {
+                profile: Some(name.clone()),
+                packages: profile.packages.clone(),
+                reports_bucket: profile.reports_bucket.clone(),
+                ..options
+            },
             files,
             config,
-            transfer_timeout: Duration::from_secs(args.timeout.max(MIN_TRANSFER_TIMEOUT_SECS)),
-            vault: Arc::new(KeyringVault::new(profile_name)),
-            warning: resolved.verified.warning(EXE_STEM, profile_name),
+            transfer_timeout: transfer_timeout(saved),
+            vault: Arc::new(KeyringVault::new(name)),
         })
     }
 
@@ -394,45 +387,9 @@ impl Setup {
     }
 }
 
-/// Откуда взята настройка.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Flags,
-    Profile,
-    Default,
-}
-
-impl Source {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Flags => "from command-line flags",
-            Self::Profile => "from profile settings",
-            Self::Default => "default",
-        }
-    }
-}
-
-/// Права сервера: права профиля, урезанные до одобренных (macOS), затем суженные флагами.
-/// Флаг сверх прав профиля — ошибка с подсказкой, где меняются права.
-fn resolve_access(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-    approvals: Option<&dyn ApprovalStore>,
-) -> anyhow::Result<Resolved> {
-    let profile = args.profile();
-    approval::resolve_with(
-        approvals,
-        profile,
-        &settings.access(),
-        &args.access_request(),
-    )
-    .map_err(|err| {
-        anyhow!(
-            "{err}. The access of a profile is changed with `play-console-mcp ui` \
-             (profile `{profile}`); registrations made by older versions with access flags are updated by \
-             `play-console-mcp connect`"
-        )
-    })
+/// Таймаут передачи файлов: не меньше [`MIN_TRANSFER_TIMEOUT_SECS`].
+fn transfer_timeout(config: &ProfileConfig) -> Duration {
+    Duration::from_secs(config.limits.timeout_secs().max(MIN_TRANSFER_TIMEOUT_SECS))
 }
 
 /// Уровень доступа ядра по уровню из mcp-kit.
@@ -444,198 +401,15 @@ pub fn api_level(level: mcp_kit::AccessLevel) -> AccessLevel {
     }
 }
 
-/// Откуда взяты права: из флагов (сужены), из профиля или по умолчанию (только чтение).
-fn access_source(args: &ServeArgs, settings: &ProfileSettings) -> Source {
-    let request = args.access_request();
-    if request.level.is_some() || !request.allow_path.is_empty() {
-        Source::Flags
-    } else if settings.access().is_read_only() {
-        Source::Default
-    } else {
-        Source::Profile
-    }
+/// Откуда берётся уровень логов, для `auth status`.
+pub fn log_level_text(level: Option<&str>) -> String {
+    level.map_or_else(
+        || format!("RUST_LOG, otherwise {DEFAULT_LOG_LEVEL}"),
+        str::to_owned,
+    )
 }
 
-/// Наборы: `--toolsets`, если задан, иначе из профиля; пусто — наборы по умолчанию (`None`).
-fn effective_toolsets(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-) -> anyhow::Result<(Option<Vec<String>>, Source)> {
-    let cli = normalize_toolsets(&args.toolsets).map_err(|err| anyhow!(err))?;
-    if !cli.is_empty() {
-        return Ok((Some(cli), Source::Flags));
-    }
-    let saved =
-        normalize_toolsets(&settings.toolsets).map_err(|err| anyhow!("profile settings: {err}"))?;
-    Ok(if saved.is_empty() {
-        (None, Source::Default)
-    } else {
-        (Some(saved), Source::Profile)
-    })
-}
-
-fn effective_options(
-    args: &ServeArgs,
-    settings: &ProfileSettings,
-    access: &ProfileAccess,
-) -> anyhow::Result<ServerOptions> {
-    let (toolsets, _) = effective_toolsets(args, settings)?;
-    Ok(ServerOptions {
-        max_access: api_level(access.level),
-        toolsets,
-        dynamic_toolsets: args.dynamic_toolsets || settings.dynamic_toolsets,
-        profile: Some(args.profile().to_owned()),
-        packages: settings.packages.clone(),
-        reports_bucket: settings.reports_bucket.clone(),
-        ..ServerOptions::default()
-    })
-}
-
-/// `serve --status`: действующие настройки сервера без запуска и без запросов к API.
-/// Ключ не выводится: печатается только, сохранён ли он, и адрес сервисного аккаунта в маске.
-pub fn status(
-    store: &dyn KeyStore,
-    repo: &ProfileRepo,
-    approvals: Option<&dyn ApprovalStore>,
-    args: &ServeArgs,
-    ui: &mut dyn Ui,
-) -> anyhow::Result<()> {
-    args.validate()?;
-    let profile = args.profile();
-    let settings = repo.get(profile)?.unwrap_or_default();
-    // У профиля gcloud в хранилище ничего нет: к нему не обращаемся.
-    let has_key = match settings.kind {
-        ProfileKind::ServiceAccount | ProfileKind::Oauth => store.contains(profile)?,
-        ProfileKind::Gcloud => settings.client_email.is_some(),
-    };
-    let resolved = resolve_access(args, &settings, approvals)?;
-    let access = api_level(resolved.access.level);
-    let access_source = access_source(args, &settings);
-    let (_, toolsets_source) = effective_toolsets(args, &settings)?;
-    let tools_file = tools::user_tools_file(repo);
-    let options = ServerOptions {
-        custom_tools: tools::load(Some(&tools_file), &args.tools_file)?,
-        ..effective_options(args, &settings, &resolved.access)?
-    };
-    let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
-    let files =
-        FilePolicy::with_defaults(&resolved.access.allow_path).map_err(|err| anyhow!(err))?;
-
-    ui.say(&format!("Profile:   {profile}"));
-    let key_line = match (settings.kind, has_key) {
-        (ProfileKind::ServiceAccount, true) => {
-            format!("stored in the system keychain (service `{KEYRING_SERVICE}`)")
-        }
-        (ProfileKind::ServiceAccount, false) => format!(
-            "not found; store it with `play-console-mcp auth login --profile {profile} \
-             --key-file <service-account.json>`"
-        ),
-        (ProfileKind::Gcloud, true) => format!(
-            "none needed: gcloud impersonation ({})",
-            settings.gcloud.as_deref().map_or_else(
-                || "gcloud from PATH".to_owned(),
-                |p| p.display().to_string()
-            )
-        ),
-        (ProfileKind::Gcloud, false) => format!(
-            "gcloud impersonation without a service account; run `play-console-mcp auth login \
-             --profile {profile} --impersonate <SERVICE_ACCOUNT_EMAIL>`"
-        ),
-        (ProfileKind::Oauth, true) => format!(
-            "none needed: Google sign-in through your OAuth client, stored in the system \
-             keychain (service `{KEYRING_SERVICE}`)"
-        ),
-        (ProfileKind::Oauth, false) => format!(
-            "no Google sign-in found; sign in with `play-console-mcp auth login --profile \
-             {profile} --oauth-client <client_secret.json>`"
-        ),
-    };
-    ui.say(&format!("Key:       {key_line}"));
-    let account = match settings.kind {
-        ProfileKind::Oauth => "your Google account".to_owned(),
-        _ => settings
-            .client_email
-            .as_deref()
-            .map_or_else(|| "unknown".to_owned(), mask_email),
-    };
-    ui.say(&format!("Account:   {account}"));
-    ui.say(&format!(
-        "Project:   {}",
-        settings.project_id.as_deref().unwrap_or("unknown")
-    ));
-    ui.say(&format!(
-        "Access:    {} ({}; {})",
-        access_name(access),
-        access_description(access),
-        access_source.label()
-    ));
-    ui.say(&format!(
-        "Approval:  {}",
-        approval_text(&resolved.verified.state)
-    ));
-    if let Some(warning) = resolved.verified.warning(EXE_STEM, profile) {
-        ui.say(&format!("Warning:   {warning}"));
-    }
-    let enabled = registry.enabled_toolsets();
-    let toolsets_text = if enabled.len() == play_console_api::spec::toolsets().len() {
-        ALL_TOOLSETS.to_owned()
-    } else if enabled.is_empty() {
-        "none".to_owned()
-    } else {
-        enabled.join(",")
-    };
-    ui.say(&format!(
-        "Toolsets:  {toolsets_text} ({})",
-        toolsets_source.label()
-    ));
-    // В динамическом режиме это наборы при запуске (без выбора — ни одного), остальные
-    // агент включает сам.
-    let dynamic = match (args.dynamic_toolsets, settings.dynamic_toolsets) {
-        (true, _) => format!("on ({})", Source::Flags.label()),
-        (false, true) => format!("on ({})", Source::Profile.label()),
-        (false, false) => "off".to_owned(),
-    };
-    ui.say(&format!("Dynamic:   {dynamic}"));
-    ui.say(&format!("Tools:     {}", registry.len()));
-    let custom_registered = options
-        .custom_tools
-        .iter()
-        .filter(|tool| registry.get(&tool.name).is_some())
-        .count();
-    ui.say(&format!(
-        "Custom:    {} defined, {custom_registered} registered (user file: {}{})",
-        options.custom_tools.len(),
-        tools_file.display(),
-        if tools_file.exists() {
-            ""
-        } else {
-            ", not found"
-        }
-    ));
-    ui.say(&format!(
-        "Packages:  {}",
-        if settings.packages.is_empty() {
-            "none".to_owned()
-        } else {
-            settings.packages.join(", ")
-        }
-    ));
-    ui.say(&format!(
-        "Reports:   {}",
-        settings
-            .reports_bucket
-            .as_deref()
-            .unwrap_or("bucket not set (report_download needs it)")
-    ));
-    ui.say(&format!("Files:     {}", files.describe_roots()));
-    ui.say(&format!("Profiles:  {}", repo.path().display()));
-    if !has_key {
-        ui.say("The server cannot start until the profile has credentials.");
-    }
-    Ok(())
-}
-
-/// Состояние одобрения для `serve --status`.
+/// Состояние одобрения для `auth status`.
 pub fn approval_text(state: &ApprovalState) -> String {
     match state {
         ApprovalState::NotRequired => "not used on this platform (the permissions of the \
@@ -651,19 +425,13 @@ pub fn approval_text(state: &ApprovalState) -> String {
     }
 }
 
-fn access_description(access: AccessLevel) -> &'static str {
-    match access {
-        AccessLevel::Read => "read tools only",
-        AccessLevel::Write => "read and write tools, no publishing, money or delete",
-        AccessLevel::Destructive => "read, write, publish and delete tools",
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use mcp_kit::AccessLevel as Level;
+    use mcp_kit::ProfileAccess;
+    use mcp_kit::approval::testing::MemoryStore as Approvals;
     use play_console_api::auth::MemoryStore;
     use play_console_api::executor::ServiceHosts;
-    use play_console_api::oauth::SCOPES;
     use play_console_api::{CachedTokens, ServiceAccountFetcher};
     use play_console_mcp_core::composite::testing::MemoryVault;
     use rmcp::model::CallToolRequestParams;
@@ -673,24 +441,6 @@ mod tests {
 
     use super::*;
     use crate::testing::generated_key;
-    use crate::ui::testing::ScriptedUi;
-
-    #[derive(Debug, clap::Parser)]
-    struct Wrapper {
-        #[command(flatten)]
-        serve: ServeArgs,
-    }
-
-    fn try_parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
-        use clap::Parser;
-        let mut argv = vec!["serve"];
-        argv.extend_from_slice(args);
-        Wrapper::try_parse_from(argv).map(|w| w.serve)
-    }
-
-    fn parse(args: &[&str]) -> ServeArgs {
-        try_parse(args).unwrap()
-    }
 
     fn settings(write: bool, destructive: bool, toolsets: &[&str]) -> ProfileSettings {
         ProfileSettings {
@@ -702,16 +452,6 @@ mod tests {
             toolsets: toolsets.iter().map(|s| s.to_string()).collect(),
             ..ProfileSettings::default()
         }
-    }
-
-    fn options(args: &[&str], saved: &ProfileSettings) -> ServerOptions {
-        try_options(args, saved).unwrap()
-    }
-
-    fn try_options(args: &[&str], saved: &ProfileSettings) -> anyhow::Result<ServerOptions> {
-        let args = parse(args);
-        let resolved = resolve_access(&args, saved, None)?;
-        effective_options(&args, saved, &resolved.access)
     }
 
     /// Временный каталог профилей и хранилище в памяти: настоящий keychain не трогаем.
@@ -731,303 +471,81 @@ mod tests {
         (dir, repo, store)
     }
 
-    fn status_text(args: &[&str], repo: &ProfileRepo, store: &MemoryStore) -> String {
-        let mut ui = ScriptedUi::answering(&[]);
-        status(store, repo, None, &parse(args), &mut ui).unwrap();
-        ui.text()
+    fn load(repo: &ProfileRepo, approvals: Option<&dyn ApprovalStore>) -> ServeSettings {
+        ServeSettings::load(Some("ci"), repo, approvals).unwrap()
+    }
+
+    /// Сервер из настроек профиля `ci`, как при запуске `serve`.
+    fn try_setup(repo: &ProfileRepo, store: &MemoryStore) -> anyhow::Result<Setup> {
+        Setup::load(&load(repo, None), store, repo)
+    }
+
+    fn setup_error(repo: &ProfileRepo, store: &MemoryStore) -> String {
+        format!("{:#}", try_setup(repo, store).err().unwrap())
     }
 
     #[test]
     fn defaults() {
-        let args = parse(&[]);
-        assert_eq!(args.timeout, DEFAULT_TIMEOUT_SECS);
-        assert_eq!(args.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
-        let options = options(&[], &ProfileSettings::default());
-        assert_eq!(options.max_access, AccessLevel::Read);
-        assert_eq!(options.toolsets, None);
-        assert!(try_parse(&["--timeout", "0"]).unwrap().validate().is_err());
-        assert!(
-            try_parse(&["--max-response-bytes", "0"])
-                .unwrap()
-                .validate()
-                .is_err()
-        );
-        assert!(parse(&["--profile", "bad name"]).validate().is_err());
+        let (_dir, repo, store) = fixture(None, true);
+        let setup = try_setup(&repo, &store).unwrap();
+        assert_eq!(setup.options.profile.as_deref(), Some("ci"));
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert_eq!(setup.options.toolsets, None);
+        assert!(!setup.options.dynamic_toolsets);
+        assert_eq!(setup.config.timeout, Duration::from_secs(60));
+        assert_eq!(setup.config.max_response_bytes, 262_144);
+
+        let settings = ServeSettings::load(None, &repo, None).unwrap();
+        assert_eq!(settings.name, DEFAULT_PROFILE);
+        assert!(ServeSettings::load(Some("bad name"), &repo, None).is_err());
     }
 
     #[test]
-    fn flags_narrow_access_and_win_for_toolsets() {
-        let saved = settings(true, true, &["listing"]);
-        let from_profile = options(&[], &saved);
-        assert_eq!(from_profile.max_access, AccessLevel::Destructive);
-        assert_eq!(from_profile.toolsets, Some(vec!["listing".to_owned()]));
-        assert_eq!(from_profile.packages, ["com.example.app"]);
+    fn settings_come_from_the_profile() {
+        let (_dir, repo, store) = fixture(Some(settings(true, true, &["listing"])), true);
+        let options = try_setup(&repo, &store).unwrap().options;
+        assert_eq!(options.max_access, AccessLevel::Destructive);
+        assert_eq!(options.toolsets, Some(vec!["listing".to_owned()]));
+        assert_eq!(options.packages, ["com.example.app"]);
+        assert!(!options.dynamic_toolsets);
 
-        let flags = options(&["--allow-write", "--toolsets", "apps, reviews"], &saved);
-        assert_eq!(flags.max_access, AccessLevel::Write);
+        repo.upsert("ci", settings(true, false, &["apps", " reviews"]))
+            .unwrap();
+        let options = try_setup(&repo, &store).unwrap().options;
+        assert_eq!(options.max_access, AccessLevel::Write);
         assert_eq!(
-            flags.toolsets,
+            options.toolsets,
             Some(vec!["apps".to_owned(), "reviews".to_owned()])
         );
 
-        let all = options(&["--toolsets", "all"], &saved);
+        repo.upsert("ci", settings(false, false, &["all"])).unwrap();
         assert_eq!(
-            all.toolsets.unwrap().len(),
+            try_setup(&repo, &store)
+                .unwrap()
+                .options
+                .toolsets
+                .unwrap()
+                .len(),
             play_console_api::spec::toolsets().len()
         );
-        let err = try_options(&["--toolsets", "nope"], &saved).unwrap_err();
-        assert!(err.to_string().contains("unknown toolset `nope`"), "{err}");
-        let broken = settings(false, false, &["nope"]);
-        let err = try_options(&[], &broken).unwrap_err();
-        assert!(err.to_string().contains("profile settings"), "{err}");
 
-        // Флаги не расширяют права профиля.
-        let read_only = settings(false, false, &[]);
-        let err = try_options(&["--allow-write"], &read_only).unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("profile allows only `read`"), "{text}");
-        assert!(
-            text.contains("`play-console-mcp ui` (profile `default`)"),
-            "{text}"
-        );
-        let write = settings(true, false, &[]);
-        assert!(try_options(&["--allow-destructive"], &write).is_err());
-    }
-
-    #[test]
-    fn allow_path_comes_from_profile_and_flags_narrow_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let inner = root.join("inner");
-        std::fs::create_dir(&inner).unwrap();
-        let saved = ProfileSettings {
-            allow_path: vec![root.clone()],
-            ..settings(false, false, &[])
-        };
-        let args = parse(&[]);
-        let resolved = resolve_access(&args, &saved, None).unwrap();
-        assert_eq!(resolved.access.allow_path, vec![root.clone()]);
-        let args = parse(&["--allow-path", inner.to_str().unwrap()]);
-        let resolved = resolve_access(&args, &saved, None).unwrap();
-        assert_eq!(resolved.access.allow_path, vec![inner]);
-        let other = tempfile::tempdir().unwrap();
-        let args = parse(&["--allow-path", other.path().to_str().unwrap()]);
-        let err = resolve_access(&args, &saved, None).unwrap_err();
-        assert!(
-            err.to_string().contains("not inside a directory allowed"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn unapproved_access_runs_read_only_with_a_warning() {
-        use mcp_kit::approval::testing::MemoryStore;
-
-        let (_dir, repo, store) = fixture(Some(settings(true, true, &[])), true);
-        let approvals = MemoryStore::default();
-        let setup = Setup::load(
-            &parse(&["--profile", "ci"]),
-            &store,
-            &repo,
-            Some(&approvals),
+        repo.upsert(
+            "ci",
+            ProfileSettings {
+                timeout: Some(600),
+                max_response_bytes: Some(1024),
+                dynamic_toolsets: true,
+                reports_bucket: Some("pubsite_prod_rev_0123456789".into()),
+                ..settings(false, false, &[])
+            },
         )
         .unwrap();
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
-        let warning = setup.warning.unwrap();
-        assert!(warning.contains("not approved on this Mac"), "{warning}");
-        assert!(warning.contains("play-console-mcp ui"), "{warning}");
-        // Старая регистрация с флагами в пределах профиля запускается, но на чтение.
-        let setup = Setup::load(
-            &parse(&["--profile", "ci", "--allow-destructive"]),
-            &store,
-            &repo,
-            Some(&approvals),
-        )
-        .unwrap();
-        assert_eq!(setup.options.max_access, AccessLevel::Read);
-
-        approvals
-            .save(
-                "ci",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]),
-            )
-            .unwrap();
-        let setup = Setup::load(
-            &parse(&["--profile", "ci"]),
-            &store,
-            &repo,
-            Some(&approvals),
-        )
-        .unwrap();
-        assert_eq!(setup.options.max_access, AccessLevel::Write);
-        assert!(setup.warning.unwrap().contains("only `write` is approved"));
-
-        let mut ui = ScriptedUi::answering(&[]);
-        status(
-            &store,
-            &repo,
-            Some(&approvals),
-            &parse(&["--profile", "ci"]),
-            &mut ui,
-        )
-        .unwrap();
-        let text = ui.text();
-        assert!(text.contains("Access:    write"), "{text}");
-        assert!(
-            text.contains("Approval:  only `write` is approved on this Mac"),
-            "{text}"
-        );
-        assert!(text.contains("Warning:   profile `ci`"), "{text}");
-    }
-
-    #[test]
-    fn dynamic_toolsets_from_flag_or_profile() {
-        assert!(!options(&[], &ProfileSettings::default()).dynamic_toolsets);
-        assert!(options(&["--dynamic-toolsets"], &ProfileSettings::default()).dynamic_toolsets);
-        let saved = ProfileSettings {
-            dynamic_toolsets: true,
-            ..ProfileSettings::default()
-        };
-        let opts = options(&[], &saved);
-        assert!(opts.dynamic_toolsets);
-        assert_eq!(opts.toolsets, None);
-
-        let (_dir, repo, store) = fixture(Some(saved), true);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains("Dynamic:   on (from profile settings)"),
-            "{text}"
-        );
-        assert!(text.contains("Toolsets:  none"), "{text}");
-        assert!(text.contains("Tools:     5"), "{text}");
-    }
-
-    #[test]
-    fn status_counts_custom_tools() {
-        let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(text.contains("Dynamic:   off"), "{text}");
-        assert!(
-            text.contains("Custom:    0 defined, 0 registered (user file: "),
-            "{text}"
-        );
-        assert!(text.contains("tools.toml, not found)"), "{text}");
-
-        std::fs::write(
-            dir.path().join("config").join("tools.toml"),
-            crate::cli::tools::tests::SAMPLE,
-        )
-        .unwrap();
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        // Инструмент записи определён, но без права записи в профиле не зарегистрирован.
-        assert!(
-            text.contains("Custom:    2 defined, 1 registered"),
-            "{text}"
-        );
-        repo.upsert("ci", settings(true, false, &[])).unwrap();
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains("Custom:    2 defined, 2 registered"),
-            "{text}"
-        );
-
-        // `--tools-file` добавляет файл; ошибка в нём — ошибка запуска.
-        let extra = dir.path().join("project.toml");
-        std::fs::write(&extra, "[[tools]]\nname = \"x\"\n").unwrap();
-        let mut ui = ScriptedUi::answering(&[]);
-        let args = parse(&["--profile", "ci", "--tools-file", extra.to_str().unwrap()]);
-        let err = status(&store, &repo, None, &args, &mut ui).unwrap_err();
-        assert!(err.to_string().contains("project.toml"), "{err}");
-        let err = Setup::load(&args, &store, &repo, None).err().unwrap();
-        assert!(format!("{err:#}").contains("project.toml"), "{err:#}");
-    }
-
-    #[test]
-    fn status_shows_settings_without_key_values() {
-        let (_dir, repo, store) = fixture(Some(settings(false, true, &[])), true);
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(text.contains("Profile:   ci"), "{text}");
-        assert!(text.contains("stored in the system keychain"), "{text}");
-        assert!(text.contains("Account:   pu***@"), "{text}");
-        assert!(!text.contains("publisher@"), "{text}");
-        assert!(text.contains("Project:   test-project"), "{text}");
-        assert!(text.contains("Access:    destructive"), "{text}");
-        assert!(text.contains("from profile settings"), "{text}");
-        assert!(
-            text.contains("Approval:  not used on this platform"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Toolsets:  apps,releases,reviews,vitals (default)"),
-            "{text}"
-        );
-        assert!(text.contains("Packages:  com.example.app"), "{text}");
-        assert!(!text.contains("cannot start"), "{text}");
-        assert!(!text.contains("PRIVATE KEY"), "{text}");
-
-        let (_dir, repo, store) = fixture(None, false);
-        let text = status_text(&["--profile", "ci", "--toolsets", "all"], &repo, &store);
-        assert!(text.contains("Key:       not found"), "{text}");
-        assert!(text.contains("Toolsets:  all"), "{text}");
-        assert!(text.contains("cannot start"), "{text}");
-    }
-
-    #[test]
-    fn allowed_paths_and_reports_bucket() {
-        let saved = ProfileSettings {
-            reports_bucket: Some("pubsite_prod_rev_0123456789".into()),
-            ..settings(false, false, &[])
-        };
-        assert_eq!(
-            options(&[], &saved).reports_bucket.as_deref(),
-            Some("pubsite_prod_rev_0123456789")
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        let extra = dir.path().join("builds");
-        std::fs::create_dir(&extra).unwrap();
-        let (_profiles, repo, store) = fixture(
-            Some(ProfileSettings {
-                allow_path: vec![extra.clone()],
-                ..saved
-            }),
-            true,
-        );
-        let extra_arg = extra.to_str().unwrap();
-        let args = ["--profile", "ci", "--allow-path", extra_arg];
-        assert_eq!(parse(&args).allow_path, std::slice::from_ref(&extra));
-        // Каталог профиля без флагов — тоже в списке.
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(
-            text.contains("Reports:   pubsite_prod_rev_0123456789"),
-            "{text}"
-        );
-        // На Windows canonicalize даёт verbatim-путь, а статус показывает его без префикса.
-        let canonical = extra.canonicalize().unwrap().display().to_string();
-        let shown = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical);
-        assert!(text.contains(shown), "{text}");
-
-        let text = status_text(&args, &repo, &store);
-        assert!(text.contains("from command-line flags"), "{text}");
-        assert!(text.contains(shown), "{text}");
-
-        // Несуществующий каталог — ошибка запуска, а не молча пустой список.
-        let missing = dir.path().join("missing");
-        let args = parse(&["--profile", "ci", "--allow-path", missing.to_str().unwrap()]);
-        assert!(Setup::load(&args, &store, &repo, None).is_err());
-
-        let setup = Setup::load(
-            &parse(&["--profile", "ci", "--timeout", "5"]),
-            &store,
-            &repo,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            setup.transfer_timeout,
-            Duration::from_secs(MIN_TRANSFER_TIMEOUT_SECS)
-        );
-        assert!(!setup.files.is_disabled());
+        let setup = try_setup(&repo, &store).unwrap();
+        assert_eq!(setup.config.timeout, Duration::from_secs(600));
+        assert_eq!(setup.transfer_timeout, Duration::from_secs(600));
+        assert_eq!(setup.config.max_response_bytes, 1024);
+        assert!(setup.options.dynamic_toolsets);
+        assert_eq!(setup.options.toolsets, None);
         assert_eq!(
             setup.options.reports_bucket.as_deref(),
             Some("pubsite_prod_rev_0123456789")
@@ -1035,12 +553,225 @@ mod tests {
     }
 
     #[test]
-    fn setup_requires_a_key() {
-        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), false);
-        let err = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None)
+    fn wrong_settings_stop_the_start_and_the_preview() {
+        let (dir, repo, store) = fixture(None, true);
+        let broken = dir.path().join("broken.toml");
+        std::fs::write(&broken, "[[tools]]\nname = \"x\"\n").unwrap();
+        let base = || settings(false, false, &[]);
+        for (saved, expected) in [
+            (settings(false, false, &["nope"]), "unknown toolset `nope`"),
+            (
+                ProfileSettings {
+                    timeout: Some(0),
+                    ..base()
+                },
+                "timeout",
+            ),
+            (
+                ProfileSettings {
+                    max_response_bytes: Some(0),
+                    ..base()
+                },
+                "max_response_bytes",
+            ),
+            (
+                ProfileSettings {
+                    tools_file: vec![broken.clone()],
+                    ..base()
+                },
+                "broken.toml",
+            ),
+        ] {
+            repo.upsert("ci", saved).unwrap();
+            for err in [
+                setup_error(&repo, &store),
+                // Настройки проверяются до чтения ключа.
+                setup_error(&repo, &MemoryStore::new()),
+                format!("{:#}", load(&repo, None).preview(&repo).err().unwrap()),
+            ] {
+                assert!(err.contains(expected), "{err}");
+                assert!(err.contains("settings of profile `ci`"), "{err}");
+                assert!(err.contains("play-console-mcp ui"), "{err}");
+            }
+        }
+
+        repo.upsert(
+            "ci",
+            ProfileSettings {
+                log_level: Some("no such=filter=".into()),
+                ..base()
+            },
+        )
+        .unwrap();
+        let settings = load(&repo, None);
+        for err in [
+            settings.init_logging().unwrap_err(),
+            settings.preview(&repo).err().unwrap(),
+        ] {
+            assert!(format!("{err:#}").contains("`log_level`"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn log_level_of_the_settings_wins() {
+        assert_eq!(log_filter(Some("debug")).unwrap().to_string(), "debug");
+        assert!(log_filter(None).is_ok());
+    }
+
+    #[test]
+    fn unapproved_access_runs_read_only_with_a_warning() {
+        let (dir, repo, store) = fixture(None, true);
+        let extra = dir.path().canonicalize().unwrap();
+        let saved = ProfileSettings {
+            allow_path: vec![extra.clone()],
+            ..settings(true, true, &[])
+        };
+        repo.upsert("ci", saved).unwrap();
+        let approvals = Approvals::default();
+        let loaded = load(&repo, Some(&approvals));
+        let warning = loaded.warning.as_deref().unwrap();
+        assert!(warning.contains("not approved on this Mac"), "{warning}");
+        assert!(warning.contains("play-console-mcp ui"), "{warning}");
+        assert_eq!(loaded.approval, ApprovalState::Missing);
+        assert_eq!(approval_text(&loaded.approval), "not approved on this Mac");
+        let setup = Setup::load(&loaded, &store, &repo).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Read);
+        assert!(!setup.files.roots().contains(&extra));
+        // `call` и `ui` получают те же права.
+        let console = load(&repo, Some(&approvals)).for_console().unwrap();
+        assert_eq!(console.config.access, ProfileAccess::read_only());
+
+        approvals
+            .save("ci", &ProfileAccess::new(Level::Write, vec![]))
+            .unwrap();
+        let loaded = load(&repo, Some(&approvals));
+        assert!(
+            approval_text(&loaded.approval).contains("only `write` is approved"),
+            "{:?}",
+            loaded.approval
+        );
+        assert!(loaded.warning.is_some());
+        let setup = Setup::load(&loaded, &store, &repo).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Write);
+        assert!(!setup.files.roots().contains(&extra));
+
+        approvals
+            .save(
+                "ci",
+                &ProfileAccess::new(Level::Destructive, vec![extra.clone()]),
+            )
+            .unwrap();
+        let loaded = load(&repo, Some(&approvals));
+        assert_eq!(loaded.warning, None);
+        let setup = Setup::load(&loaded, &store, &repo).unwrap();
+        assert_eq!(setup.options.max_access, AccessLevel::Destructive);
+        assert!(setup.files.roots().contains(&extra));
+    }
+
+    #[test]
+    fn console_gets_all_toolsets_of_a_profile_with_toolsets_on_demand() {
+        let load_console = |dynamic, toolsets: &[&str]| {
+            let (_dir, repo, _store) = fixture(
+                Some(ProfileSettings {
+                    dynamic_toolsets: dynamic,
+                    ..settings(false, false, toolsets)
+                }),
+                false,
+            );
+            load(&repo, None)
+                .for_console()
+                .map(|settings| settings.config)
+        };
+        let config = load_console(true, &["apps"]).unwrap();
+        assert!(!config.dynamic_toolsets);
+        assert_eq!(config.toolsets, ["all"]);
+        let config = load_console(false, &["apps"]).unwrap();
+        assert_eq!(config.toolsets, ["apps"]);
+        // Неизвестный набор — ошибка, даже если включены все.
+        let err = load_console(true, &["nope"]).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown toolset `nope`"));
+    }
+
+    #[test]
+    fn directories_of_the_profile_are_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = dir.path().join("builds");
+        std::fs::create_dir(&extra).unwrap();
+        let saved = |path: PathBuf| ProfileSettings {
+            allow_path: vec![path],
+            timeout: Some(5),
+            ..settings(false, false, &[])
+        };
+        let (_profiles, repo, store) = fixture(Some(saved(extra.clone())), true);
+        let setup = try_setup(&repo, &store).unwrap();
+        assert!(setup.files.roots().contains(&extra.canonicalize().unwrap()));
+        assert_eq!(
+            setup.transfer_timeout,
+            Duration::from_secs(MIN_TRANSFER_TIMEOUT_SECS)
+        );
+
+        // Несуществующий каталог — ошибка запуска, а не молча пустой список.
+        repo.upsert("ci", saved(dir.path().join("missing")))
+            .unwrap();
+        let err = ServeSettings::load(Some("ci"), &repo, None)
+            .and_then(|settings| Setup::load(&settings, &store, &repo))
             .err()
             .unwrap();
-        let text = format!("{err:#}");
+        let err = format!("{err:#}");
+        assert!(err.contains("settings of profile `ci`"), "{err}");
+        assert!(err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn custom_tools_are_loaded_from_the_profile() {
+        let (dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
+        let count =
+            |repo: &ProfileRepo| try_setup(repo, &store).unwrap().options.custom_tools.len();
+        assert_eq!(count(&repo), 0);
+        let user = dir.path().join("config").join("tools.toml");
+        std::fs::write(&user, crate::cli::tools::tests::SAMPLE).unwrap();
+        assert_eq!(count(&repo), 2);
+
+        std::fs::remove_file(&user).unwrap();
+        let mine = dir.path().join("mine.toml");
+        std::fs::write(&mine, crate::cli::tools::tests::SAMPLE).unwrap();
+        repo.upsert(
+            "ci",
+            ProfileSettings {
+                tools_file: vec![mine],
+                ..settings(false, false, &[])
+            },
+        )
+        .unwrap();
+        assert_eq!(count(&repo), 2);
+    }
+
+    #[tokio::test]
+    async fn http_config_cannot_be_used_with_a_profile() {
+        let err = run(ServeArgs {
+            profile: Some("ci".into()),
+            http_config: Some("/no/http.toml".into()),
+        })
+        .await
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("--profile or PLAY_CONSOLE_MCP_PROFILE"),
+            "{err}"
+        );
+        let err = run(ServeArgs {
+            profile: None,
+            http_config: Some("/no/http.toml".into()),
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("/no/http.toml"), "{err:#}");
+    }
+
+    #[test]
+    fn setup_requires_a_key() {
+        let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), false);
+        let text = setup_error(&repo, &store);
         assert!(text.contains("auth login --profile ci"), "{text}");
     }
 
@@ -1071,11 +802,7 @@ mod tests {
         repo.upsert("ci", saved).unwrap();
         // Хранилище пустое: профилю gcloud оно не нужно.
         let store = MemoryStore::new();
-        let text = status_text(&["--profile", "ci"], &repo, &store);
-        assert!(text.contains("Key:       none needed: gcloud"), "{text}");
-        assert!(!text.contains("cannot start"), "{text}");
-
-        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
+        let mut setup = try_setup(&repo, &store).unwrap();
         // gcloud при запуске не вызывается.
         assert!(!dir.path().join("args.txt").exists());
         setup.config.services = ServiceHosts::all_at(&api.uri()).unwrap();
@@ -1131,7 +858,7 @@ mod tests {
             .await;
 
         let (_dir, repo, store) = fixture(Some(settings(false, false, &[])), true);
-        let mut setup = Setup::load(&parse(&["--profile", "ci"]), &store, &repo, None).unwrap();
+        let mut setup = try_setup(&repo, &store).unwrap();
         // Запуск не обращается к сети: токен ещё не запрошен.
         assert_eq!(api.received_requests().await.unwrap().len(), 0);
         // Firebase App Distribution — свой источник токенов (область cloud-platform).

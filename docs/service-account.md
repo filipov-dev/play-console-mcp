@@ -206,9 +206,9 @@ play-console-mcp auth login --key-file ~/Downloads/service-account.json
 
 ## Где хранится ключ
 
-- Только в системном хранилище: Keychain в macOS, Secret Service в Linux (GNOME Keyring, KDE Wallet, KeePassXC). Сервис записи — `dev.filipov.play-console-mcp`, учётная запись — имя профиля.
+- Только в системном хранилище: Keychain в macOS, Secret Service в Linux (GNOME Keyring, KDE Wallet, KeePassXC), Credential Manager в Windows. Сервис записи — `dev.filipov.play-console-mcp`, учётная запись — имя профиля (в Windows ключ занимает несколько записей, см. [Безопасность](security.md#ключ-сервисного-аккаунта-и-access-token)).
 - Ключ не читается из переменных окружения (`GOOGLE_APPLICATION_CREDENTIALS` и других), `.env`, файлов `gcloud` и аргументов командной строки и не пишется в конфигурацию MCP-клиента. Файлового хранилища нет.
-- В `~/.config/play-console-mcp/profiles.toml` — только несекретные настройки: способ входа, адрес сервисного аккаунта и проект (для `auth status`), путь к gcloud (для профиля gcloud), пакеты и бакет отчётов по умолчанию, клиент и уровень доступа.
+- В `~/.config/play-console-mcp/profiles.toml` — только несекретные настройки: способ входа, адрес сервисного аккаунта и проект (для `auth status`), путь к gcloud (для профиля gcloud), пакеты и бакет отчётов по умолчанию, клиент и [настройки сервера](cli.md#настройки).
 - Ни одна команда не печатает ключ и access token. Если ключ нужен другой программе (fastlane `supply`, `gcloud`, Terraform), используйте [`key exec`](cli.md#key-exec): он отдаёт ключ дочерней команде временным файлом и удаляет его после завершения.
 
 Подробнее — в [Безопасности](security.md#ключ-сервисного-аккаунта-и-access-token).

@@ -1,31 +1,33 @@
-//! `play-console-mcp ui` — TUI профилей ([`mcp_kit::tui`]): профили и их настройки, права и
-//! одобрение на macOS, регистрации в Claude Code и Codex, что видно учётной записи в Play
-//! Console и инструменты с вызовом.
+//! `play-console-mcp ui` — TUI профилей ([`mcp_kit::tui`]): профили и их настройки с
+//! одобрением прав на macOS, регистрации в Claude Code и Codex, что видно учётной записи в
+//! Play Console и инструменты с вызовом.
 //!
-//! Здесь только сервисная часть ([`PlayAdapter`]): чтение и запись `profiles.toml`,
-//! состояние учётных данных (без самих ключей и токенов: адрес сервисного аккаунта — в
-//! маске), проверка доступа запросами к API, сборка сервера и повторная регистрация без
-//! флагов доступа. Сервер для инструментов собирается так же, как `serve` без флагов: права
-//! профиля, урезанные до одобренных.
+//! Здесь только сервисная часть ([`PlayAdapter`]): чтение, проверка и запись
+//! `profiles.toml`, состояние учётных данных (без самих ключей и токенов: адрес сервисного
+//! аккаунта — в маске), проверка доступа запросами к API, сборка сервера и повторная
+//! регистрация командой `serve --profile <имя>`. Сервер для инструментов собирается так же,
+//! как для `call`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use clap::Args;
-use mcp_kit::ProfileAccess;
 use mcp_kit::approval;
 use mcp_kit::call::Session;
 use mcp_kit::registrations::{self, Registration, ServerIdentity};
+use mcp_kit::removed;
+use mcp_kit::settings::{ProfileConfig, SettingsSpec, ToolsetChoice};
 use mcp_kit::tui::{self, Field, ProfileView, ServiceAdapter};
 use play_console_api::auth::{KeyStore, KeyringStore};
 use play_console_api::key::mask_email;
+use play_console_mcp_core::available_toolsets;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::cli::serve::{ServeArgs, Setup};
-use crate::clients::claude::{self, SystemRunner};
+use crate::cli::serve::{Preview, ServeSettings, Setup};
+use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
-    EXE_STEM, RegisterOptions, Registration as Outcome, Scope, ServeFlags, ServerSpec, codex,
+    EXE_STEM, RegisterOptions, Registration as Outcome, Scope, ServerSpec, codex, shell_join,
 };
 use crate::profiles::{DEFAULT_PROFILE, PROFILE_ENV, ProfileKind, ProfileRepo, ProfileSettings};
 use crate::ui::CaptureUi;
@@ -34,17 +36,22 @@ use crate::ui::CaptureUi;
 const MAX_CHECKED_PACKAGES: usize = 3;
 
 const UI_HELP: &str = "\
-Shows the profiles in profiles.toml with their settings and the state of the credentials \
-(never a key or token), the access of each profile and whether it is approved, where the \
-server is registered in Claude Code and Codex and whether those registrations agree with the \
-profile, what the account can see in Play Console (apps, and releases, reviews and vitals of \
-the default package names), and the tools the profile gives the agent.
+Tabs: 1 Profile (the account and the state of the credentials, never a key or token), 2 \
+Settings, 3 Clients (where the server is registered in Claude Code and Codex), 4 Account (what \
+the account can see in Play Console: apps, and releases, reviews and vitals of the default \
+package names), 5 Tools (the tools the profile gives the agent, and calls to them).
 
-The access (read, write or destructive, and the extra directories for local files) is changed \
-here: r, w and d set the level, a adds a directory, x removes one, s saves. On macOS, saving \
-more access than was approved asks for Touch ID or the macOS password; access that is not \
-approved does not take effect. f registers the selected entry again without access flags. \
-Press ? for the keys.";
+Settings is the only place to change the access (read, write or destructive, and the extra \
+directories for local files), toolsets, custom tools files, the request timeout, the response \
+limit and the log level. Right arrow goes to the rows, Enter or space changes a row, x removes \
+or resets it; r, w and d set the level, a adds a directory, t adds a tools file, * enables all \
+toolsets, 0 returns to the default toolsets, u undoes the changes and s saves them. On macOS, \
+saving more access than was approved asks for Touch ID or the macOS password; access that is \
+not approved does not take effect. Restart the MCP client to apply the settings.
+
+In Clients, f registers the selected entry again with only `serve --profile <NAME>`: entries \
+made by earlier versions contain flags that no longer exist. The profile may not contain what \
+was in those flags, so check its settings too.";
 
 #[derive(Debug, Clone, Args)]
 #[command(after_help = UI_HELP)]
@@ -72,16 +79,12 @@ pub struct PlayAdapter<'a> {
 }
 
 impl PlayAdapter<'_> {
-    /// Сервер с правами профиля без флагов (как `serve` без флагов), со всеми наборами.
+    /// Сервер с настройками профиля, как для `call`.
     fn setup(&self, profile: &str) -> anyhow::Result<Setup> {
-        let args = ServeArgs {
-            toolsets: vec![play_console_mcp_core::ALL_TOOLSETS.to_owned()],
-            ..ServeArgs::stdio(Some(profile.to_owned()))
-        };
         let approvals = approval::platform_store(EXE_STEM);
-        let mut setup = Setup::load(&args, self.keys, &self.repo, approvals.as_deref())?;
-        setup.options.dynamic_toolsets = false;
-        Ok(setup)
+        let settings =
+            ServeSettings::load(Some(profile), &self.repo, approvals.as_deref())?.for_console()?;
+        Setup::load(&settings, self.keys, &self.repo)
     }
 
     async fn session(&self, profile: &str) -> Result<Session, String> {
@@ -149,15 +152,6 @@ impl PlayAdapter<'_> {
                     .clone()
                     .unwrap_or_else(|| "not set".into()),
             ),
-            Field::new("Toolsets", list(&settings.toolsets, "default")),
-            Field::new(
-                "Dynamic toolsets",
-                if settings.dynamic_toolsets {
-                    "on"
-                } else {
-                    "off"
-                },
-            ),
             Field::new(
                 "Connected to",
                 settings.client.clone().unwrap_or_else(|| "-".into()),
@@ -189,22 +183,40 @@ impl ServiceAdapter for PlayAdapter<'_> {
             .iter()
             .map(|(name, settings)| ProfileView {
                 name: name.clone(),
-                access: settings.access(),
+                config: settings.config(),
                 fields: self.profile_fields(name, settings),
             })
             .collect())
     }
 
-    fn save_access(&self, profile: &str, access: &ProfileAccess) -> Result<(), String> {
-        let mut settings = self
-            .repo
-            .get(profile)
-            .map_err(|err| format!("{err:#}"))?
-            .unwrap_or_default();
-        settings.set_access(access);
-        self.repo
-            .upsert(profile, settings)
+    fn settings(&self) -> SettingsSpec {
+        SettingsSpec {
+            toolsets: available_toolsets()
+                .into_iter()
+                .map(|toolset| ToolsetChoice {
+                    slug: toolset.slug.to_owned(),
+                    description: toolset.description.to_owned(),
+                    default: toolset.default,
+                })
+                .collect(),
+            dynamic_toolsets: true,
+            grants: Vec::new(),
+        }
+    }
+
+    fn check_config(&self, config: &ProfileConfig) -> Result<(), String> {
+        Preview::new(config, &self.repo)
+            .map(drop)
             .map_err(|err| format!("{err:#}"))
+    }
+
+    fn save_config(&self, profile: &str, config: &ProfileConfig) -> Result<(), String> {
+        let save = || {
+            let mut settings = self.repo.settings(profile)?;
+            settings.set_config(config);
+            self.repo.upsert(profile, settings)
+        };
+        save().map_err(|err: anyhow::Error| format!("{err:#}"))
     }
 
     async fn check_account(&self, profile: &str) -> Result<Vec<Field>, String> {
@@ -266,6 +278,7 @@ impl ServiceAdapter for PlayAdapter<'_> {
 
     fn reregister(&self, registration: &Registration) -> Result<String, String> {
         reregister(
+            &mut SystemRunner,
             registration,
             &self.exe,
             self.codex_home.as_deref(),
@@ -360,61 +373,87 @@ fn object(value: Value) -> JsonObject {
     }
 }
 
-/// Регистрирует запись заново: та же команда `serve --profile <профиль>` с теми же наборами,
-/// но без флагов доступа. Записи проекта и локальные записи Claude Code — только из их
+/// Регистрирует запись заново командой [`Registration::repaired_args`]; имя, область и
+/// окружение записи остаются. Записи проекта и локальные записи Claude Code — только из их
 /// каталога проекта.
 fn reregister(
+    runner: &mut dyn CommandRunner,
     registration: &Registration,
     exe: &Path,
     codex_home: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Result<String, String> {
-    let serve = &registration.serve;
-    let flags = ServeFlags {
-        toolsets: serve.toolsets.clone(),
-        dynamic_toolsets: serve.dynamic_toolsets.unwrap_or(false),
-    };
-    let spec = ServerSpec::new(&registration.name, exe, &serve.profile, &flags)
-        .map_err(|err| format!("{err:#}"))?;
-    let options = RegisterOptions {
-        yes: true,
-        force: false,
-        dry_run: false,
-    };
+    let name = registration.name.as_str();
+    let profile = registration.serve.profile.as_str();
+    let mut spec = ServerSpec::new(name, exe, profile).map_err(|err| format!("{err:#}"))?;
+    spec.args = registration.repaired_args();
     let mut ui = CaptureUi::default();
     let outcome = match registration.client {
         registrations::Client::ClaudeCode => {
+            // `claude mcp` не показывает значения переменных, и новая запись их потеряла бы.
+            // Переменная с именем профиля не нужна: профиль теперь в аргументах.
+            let env: Vec<&str> = registration
+                .env_names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| *name != PROFILE_ENV)
+                .collect();
+            if !env.is_empty() {
+                return Err(format!(
+                    "`{name}` sets environment variables ({}) that a new registration would \
+                     lose; change its arguments by hand to `{}`",
+                    env.join(", "),
+                    shell_join(spec.args.iter().map(String::as_str))
+                ));
+            }
             let scope = match &registration.scope {
                 registrations::Scope::User => Scope::User,
                 registrations::Scope::Project(dir) if Some(dir.as_path()) == cwd => Scope::Project,
                 registrations::Scope::Local(dir) if Some(dir.as_path()) == cwd => Scope::Local,
                 other => {
                     let scope = match other {
-                        registrations::Scope::Local(_) => "local",
-                        _ => "project",
+                        registrations::Scope::Local(_) => Scope::Local,
+                        _ => Scope::Project,
                     };
                     return Err(format!(
-                        "`{}` is registered for {other}; run `play-console-mcp connect \
-                         claude-code --scope {scope} --name {} --profile {}` in that project",
-                        registration.name, registration.name, serve.profile
+                        "`{name}` is registered for {other}; run `play-console-mcp connect \
+                         claude-code --scope {} --name {name} --profile {profile}` in that \
+                         project: it registers `{}`",
+                        scope.as_str(),
+                        spec.display()
                     ));
                 }
             };
-            claude::register(&mut SystemRunner, &mut ui, scope, &spec, options)
+            let options = RegisterOptions {
+                yes: true,
+                force: false,
+                dry_run: false,
+            };
+            claude::register(runner, &mut ui, scope, &spec, options)
         }
         registrations::Client::Codex => {
             let home = codex_home.ok_or("cannot determine $CODEX_HOME")?;
-            codex::register(&mut ui, home, &spec, options)
+            codex::repair(home, &spec)
         }
     }
     .map_err(|err| format!("{err:#}"))?;
     match outcome {
-        Outcome::Changed | Outcome::UpToDate => Ok(format!(
-            "{} now runs `{}` as `{}`; restart the client to pick it up",
-            registration.client.display_name(),
-            spec.display(),
-            spec.name
-        )),
+        Outcome::Changed | Outcome::UpToDate => {
+            let mut message = format!(
+                "{} now runs `{}` as `{name}`; restart the client to pick it up",
+                registration.client.display_name(),
+                spec.display(),
+            );
+            let flags = &registration.serve.removed;
+            if !flags.is_empty() {
+                message.push_str(&format!(
+                    ". Removed from the entry: {}. The profile may not contain these settings: \
+                     check them on tab 2 (Settings)",
+                    removed::describe(flags)
+                ));
+            }
+            Ok(message)
+        }
         Outcome::Declined | Outcome::DryRun => Err(ui
             .lines
             .last()
@@ -425,11 +464,14 @@ fn reregister(
 
 #[cfg(test)]
 mod tests {
+    use mcp_kit::ProfileAccess;
     use mcp_kit::registrations::ServeInvocation;
+    use mcp_kit::settings::Limits;
     use play_console_api::auth::MemoryStore;
 
     use super::*;
     use crate::clients::TEST_EXE;
+    use crate::clients::claude::testing::FakeRunner;
     use crate::testing::generated_key;
 
     fn adapter<'a>(dir: &Path, keys: &'a MemoryStore) -> PlayAdapter<'a> {
@@ -442,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn shows_profiles_without_the_key_and_saves_access() {
+    fn shows_profiles_without_the_key_and_saves_settings() {
         let dir = tempfile::tempdir().unwrap();
         let keys = MemoryStore::new();
         let key = generated_key("test-project");
@@ -463,7 +505,7 @@ mod tests {
         let profiles = adapter.load_profiles().unwrap();
         assert_eq!(profiles.len(), 2);
         let work = profiles.iter().find(|p| p.name == "work").unwrap();
-        assert_eq!(work.access.level, mcp_kit::AccessLevel::Write);
+        assert_eq!(work.config.access.level, mcp_kit::AccessLevel::Write);
         let text = format!("{:?}", work.fields);
         assert!(text.contains("stored in the system keychain"), "{text}");
         assert!(text.contains("service account key"), "{text}");
@@ -475,19 +517,95 @@ mod tests {
         let empty = profiles.iter().find(|p| p.name == "empty").unwrap();
         assert!(format!("{:?}", empty.fields).contains("auth login --profile empty"));
 
-        let root = dir.path().join("files");
-        adapter
-            .save_access(
-                "work",
-                &ProfileAccess::new(mcp_kit::AccessLevel::Destructive, vec![root.clone()]),
-            )
-            .unwrap();
+        let config = ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::Destructive,
+                vec![dir.path().join("files")],
+            ),
+            toolsets: vec!["vitals".into()],
+            dynamic_toolsets: true,
+            tools_file: vec![dir.path().join("my-tools.toml")],
+            limits: Limits {
+                timeout: Some(10),
+                max_response_bytes: Some(1000),
+                log_level: Some("info".into()),
+            },
+        };
+        adapter.save_config("work", &config).unwrap();
         let saved = adapter.repo.get("work").unwrap().unwrap();
-        assert!(saved.allow_destructive);
-        assert_eq!(saved.allow_path, vec![root]);
+        assert_eq!(saved.config(), config);
         // Остальные настройки профиля не тронуты.
         assert_eq!(saved.packages, ["com.example.app"]);
         assert_eq!(saved.project_id.as_deref(), Some("test-project"));
+    }
+
+    #[test]
+    fn check_config_finds_what_stops_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = MemoryStore::new();
+        let adapter = adapter(dir.path(), &keys);
+        let spec = adapter.settings();
+        assert!(spec.dynamic_toolsets && spec.grants.is_empty());
+        assert_eq!(
+            spec.enabled_toolsets(&ProfileConfig::default()),
+            ["apps", "releases", "reviews", "vitals"]
+        );
+        assert!(spec.toolsets.iter().all(|t| !t.description.is_empty()));
+        let every = ProfileConfig {
+            toolsets: spec.toolsets.iter().map(|t| t.slug.clone()).collect(),
+            ..ProfileConfig::default()
+        };
+        adapter.check_config(&every).unwrap();
+        adapter.check_config(&ProfileConfig::default()).unwrap();
+
+        let error = |config: ProfileConfig| adapter.check_config(&config).unwrap_err();
+        let err = error(ProfileConfig {
+            toolsets: vec!["nope".into()],
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("unknown toolset `nope`"), "{err}");
+        let err = error(ProfileConfig {
+            limits: Limits {
+                log_level: Some("play_console_mcp=loud".into()),
+                ..Limits::default()
+            },
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("invalid `log_level`"), "{err}");
+        let err = error(ProfileConfig {
+            limits: Limits {
+                timeout: Some(0),
+                ..Limits::default()
+            },
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("`timeout`"), "{err}");
+        let missing = dir.path().join("missing");
+        let err = error(ProfileConfig {
+            access: ProfileAccess::new(mcp_kit::AccessLevel::Read, vec![missing.clone()]),
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("missing"), "{err}");
+        let err = error(ProfileConfig {
+            tools_file: vec![missing],
+            ..ProfileConfig::default()
+        });
+        assert!(err.contains("cannot read the custom tools file"), "{err}");
+
+        // Имена в файле профиля сверяются с `tools.toml` пользователя.
+        let sample = crate::cli::tools::tests::SAMPLE;
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let extra = dir.path().join("project.toml");
+        std::fs::write(&extra, sample).unwrap();
+        let config = ProfileConfig {
+            tools_file: vec![extra],
+            ..ProfileConfig::default()
+        };
+        adapter.check_config(&config).unwrap();
+        std::fs::write(config_dir.join("tools.toml"), sample).unwrap();
+        let err = error(config);
+        assert!(err.contains("defined more than once"), "{err}");
     }
 
     #[test]
@@ -540,34 +658,84 @@ mod tests {
             serve: ServeInvocation {
                 subcommand: Some("serve".into()),
                 profile: "work".into(),
-                toolsets: vec!["apps".into()],
-                dynamic_toolsets: Some(true),
+                removed: vec!["--allow-write".into(), "--toolsets apps".into()],
                 ..ServeInvocation::default()
             },
         }
     }
 
     #[test]
-    fn reregisters_codex_without_access_flags() {
+    fn reregisters_codex_with_the_profile_only() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("codex");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(
             codex::config_path(&home),
             format!(
-                "[mcp_servers.gplay-work]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", \"--profile\", \"work\", \"--allow-write\", \"--allow-destructive\", \"--allow-path\", \"/srv\"]\n"
+                "[mcp_servers.gplay-work]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", \"--profile\", \"work\", \"--allow-write\", \"--toolsets\", \"apps\"]\nenabled = false\n\n[mcp_servers.gplay-work.env]\nRUST_LOG = \"info\"\n"
             ),
         )
         .unwrap();
-        let reg = registration(registrations::Client::Codex, registrations::Scope::User);
-        let message = reregister(&reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
+        let mut runner = FakeRunner::default();
+        let mut reg = registration(registrations::Client::Codex, registrations::Scope::User);
+        reg.env_names = vec!["RUST_LOG".into()];
+        let message =
+            reregister(&mut runner, &reg, Path::new(TEST_EXE), Some(&home), None).unwrap();
         assert!(message.contains("Codex now runs"), "{message}");
-        let config = std::fs::read_to_string(codex::config_path(&home)).unwrap();
-        assert!(!config.contains("--allow"), "{config}");
         assert!(
-            config.contains(r#"args = ["serve", "--profile", "work", "--toolsets", "apps", "--dynamic-toolsets"]"#),
-            "{config}"
+            message.contains("`--allow-write`, `--toolsets apps`"),
+            "{message}"
         );
+        assert!(message.contains("tab 2 (Settings)"), "{message}");
+        // Остальное в записи осталось.
+        assert_eq!(
+            std::fs::read_to_string(codex::config_path(&home)).unwrap(),
+            format!(
+                "[mcp_servers.gplay-work]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", \"--profile\", \"work\"]\nenabled = false\n\n[mcp_servers.gplay-work.env]\nRUST_LOG = \"info\"\n"
+            )
+        );
+        assert!(runner.calls.is_empty());
+    }
+
+    #[test]
+    fn reregisters_claude_code_and_keeps_its_environment() {
+        let run = |reg: &Registration| {
+            let mut runner = FakeRunner::default();
+            let result = reregister(&mut runner, reg, Path::new(TEST_EXE), None, None);
+            (result, runner.calls)
+        };
+        let mut reg = registration(
+            registrations::Client::ClaudeCode,
+            registrations::Scope::User,
+        );
+        // Имя профиля теперь в аргументах, переменная с ним не нужна.
+        reg.env_names = vec![PROFILE_ENV.to_owned()];
+        let (result, commands) = run(&reg);
+        assert!(result.unwrap().contains("Claude Code now runs"));
+        assert_eq!(
+            commands,
+            [[
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                "gplay-work",
+                "--",
+                TEST_EXE,
+                "serve",
+                "--profile",
+                "work"
+            ]]
+        );
+
+        reg.env_names.push("RUST_LOG".to_owned());
+        let (result, commands) = run(&reg);
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("(RUST_LOG)") && err.contains("`serve --profile work`"),
+            "{err}"
+        );
+        assert!(commands.is_empty());
     }
 
     #[test]
@@ -577,17 +745,23 @@ mod tests {
         } else {
             ("/here", "/elsewhere")
         };
+        let elsewhere_error = |reg: &Registration| {
+            let mut runner = FakeRunner::default();
+            let cwd = Some(Path::new(here));
+            reregister(&mut runner, reg, Path::new(TEST_EXE), None, cwd).unwrap_err()
+        };
         let reg = registration(
             registrations::Client::ClaudeCode,
             registrations::Scope::Project(PathBuf::from(elsewhere)),
         );
-        let err = reregister(&reg, Path::new(TEST_EXE), None, Some(Path::new(here))).unwrap_err();
+        let err = elsewhere_error(&reg);
         assert!(err.contains("--scope project"), "{err}");
+        assert!(err.contains("serve --profile work`"), "{err}");
         let reg = registration(
             registrations::Client::ClaudeCode,
             registrations::Scope::Local(PathBuf::from(elsewhere)),
         );
-        let err = reregister(&reg, Path::new(TEST_EXE), None, Some(Path::new(here))).unwrap_err();
+        let err = elsewhere_error(&reg);
         assert!(err.contains("--scope local"), "{err}");
     }
 }

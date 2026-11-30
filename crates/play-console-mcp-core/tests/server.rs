@@ -230,7 +230,7 @@ async fn google_errors_are_tool_results() {
     assert_eq!(result.is_error, Some(true));
     assert!(text(&result).contains("`editId`"), "{}", text(&result));
 
-    // Инструмент выше уровня доступа объясняет, какой флаг нужен.
+    // Инструмент выше уровня доступа объясняет, какой доступ нужен.
     let result = call(&client, "create_edit", json!({"packageName": "x"})).await;
     assert_eq!(result.is_error, Some(true));
     assert!(
@@ -245,7 +245,7 @@ async fn google_errors_are_tool_results() {
         text(&result)
     );
 
-    // Операция загрузки и составной инструмент записи тоже объясняют флаг.
+    // Операция загрузки и составной инструмент записи тоже объясняют доступ.
     for name in ["upload_edit_bundle", "bundle_upload"] {
         let result = call(&client, name, json!({})).await;
         assert_eq!(result.is_error, Some(true));

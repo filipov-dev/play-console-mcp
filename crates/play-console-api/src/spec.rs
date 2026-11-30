@@ -168,7 +168,7 @@ pub struct MediaUploadDef {
 /// Набор инструментов: несколько ресурсов discovery под одним slug.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolsetDef {
-    /// Короткое английское имя для `--toolsets`, например `releases`.
+    /// Короткое английское имя, например `releases`.
     pub slug: &'static str,
     /// Описание набора.
     pub description: &'static str,

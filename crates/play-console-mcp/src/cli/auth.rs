@@ -26,17 +26,27 @@
 //! OAuth-клиент пользователя ([`crate::oauth_login`]): OAuth-клиент, refresh token и выданные
 //! области — в хранилище, в `profiles.toml` — только `type = "oauth"` и проект клиента.
 //! `auth logout --forget` такого профиля ещё и отзывает refresh token в Google.
+//!
+//! Настройки сервера (права, наборы, пределы) меняет только `play-console-mcp ui`: вход и
+//! обычный выход их не трогают, новый профиль получает только чтение. `auth status`
+//! показывает действующие настройки ([`ServerReport`]). `auth logout --forget` удаляет и
+//! одобренные права профиля, причём первыми (см. [`mcp_kit::approval::forget`]).
 
 use std::path::PathBuf;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
+use mcp_kit::approval::{self, ApprovalStore};
 use play_console_api::auth::{AuthError, KEYRING_SERVICE, KeyStore, KeyringStore};
 use play_console_api::key::mask_email;
-use serde_json::json;
+use serde_json::{Value, json};
+
+use super::serve::{ServeSettings, approval_text, log_level_text};
+use super::tools::user_tools_file;
 
 pub use super::ProfileArg;
 use crate::browser::{BrowserEnv, decide};
+use crate::clients::EXE_STEM;
 use crate::credentials::{Credentials, TokenEndpoints};
 use crate::guide::GuideOptions;
 use crate::login::{
@@ -45,7 +55,8 @@ use crate::login::{
 };
 use crate::oauth_login::{OAuthLoginOptions, SIGN_IN_TIMEOUT, short_scopes, sign_in};
 use crate::profiles::{
-    ProfileKind, ProfileRepo, validate_bucket, validate_package, validate_profile_name,
+    ProfileKind, ProfileRepo, ProfileSettings, validate_bucket, validate_package,
+    validate_profile_name,
 };
 use crate::ui::{SilentUi, TerminalUi, Ui};
 use crate::verify::{ApiVerifier, KeyVerifier, check_request};
@@ -81,16 +92,21 @@ pub enum AuthCommand {
     /// OAuth client, the refresh token and the granted scopes are saved in the system
     /// keychain. Scopes are fixed at sign-in: add others with --oauth-scope.
     Login(LoginArgs),
-    /// Show the profile, its service account (masked), project and whether the key is
-    /// stored; with --check also get an access token and call GET /v1beta1/apps:search.
+    /// Show the profile, its service account (masked), project, whether the key is stored,
+    /// and the server settings in effect; with --check also get an access token and call
+    /// GET /v1beta1/apps:search.
     ///
-    /// The key and the access token are never printed. Exits with an error if the key is
-    /// missing or the check fails.
+    /// The settings are those `serve` runs with: access and its approval on this Mac,
+    /// directories, toolsets, custom tools and limits. Change them with
+    /// `play-console-mcp ui`. The key and the access token are never printed. Exits with an
+    /// error if the key is missing, the settings do not let the server start or the check
+    /// fails.
     Status(StatusArgs),
     /// Remove the stored service account key or Google sign-in of the profile from the
     /// system keychain.
     ///
-    /// With --forget, the Google sign-in of an OAuth profile is also revoked at Google.
+    /// The settings of the profile and their approval are kept. With --forget they are
+    /// removed too, and the Google sign-in of an OAuth profile is revoked at Google.
     Logout(LogoutArgs),
 }
 
@@ -166,8 +182,8 @@ pub struct StatusArgs {
 pub struct LogoutArgs {
     #[command(flatten)]
     pub profile: ProfileArg,
-    /// Also remove the profile settings from profiles.toml; for a Google sign-in
-    /// (--oauth-client) also revoke it at Google.
+    /// Also remove the profile: its approved access on this Mac and its settings in
+    /// profiles.toml; for a Google sign-in (--oauth-client) also revoke it at Google.
     #[arg(long)]
     pub forget: bool,
 }
@@ -198,10 +214,28 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<()> {
         }
         AuthCommand::Status(args) => {
             let verifier = args.check.then(ApiVerifier::new).transpose()?;
-            status(&store, &repo, verifier.as_ref(), &mut ui, &args).await
+            let approvals = approval::platform_store(EXE_STEM);
+            status(
+                &store,
+                &repo,
+                approvals.as_deref(),
+                verifier.as_ref(),
+                &mut ui,
+                &args,
+            )
+            .await
         }
         AuthCommand::Logout(args) => {
-            logout(&store, &repo, &mut ui, &args.profile.profile, args.forget).await
+            let approvals = approval::platform_store(EXE_STEM);
+            logout(
+                &store,
+                &repo,
+                approvals.as_deref(),
+                &mut ui,
+                &args.profile.profile,
+                args.forget,
+            )
+            .await
         }
     }
 }
@@ -240,7 +274,9 @@ pub async fn login_with<V: KeyVerifier>(
     validate_profile_name(profile)?;
     // Всё, что можно проверить без ключа, — до чтения ключа: ошибка не должна стоить
     // лишнего вопроса или запроса.
-    let mut settings = repo.get(profile)?.unwrap_or_default();
+    let mut settings = repo
+        .get(profile)?
+        .unwrap_or_else(ProfileSettings::new_profile);
     let packages = args
         .packages
         .iter()
@@ -354,13 +390,134 @@ pub async fn login_with<V: KeyVerifier>(
     Ok(())
 }
 
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
+/// Настройки сервера для `auth status`: те, с которыми запустится `serve` через stdio. Без
+/// сети и ключа.
+struct ServerReport {
+    /// Строки вывода: название и значение.
+    lines: Vec<(&'static str, String)>,
+    json: Value,
+    /// Почему сервер с такими настройками не запустится.
+    problem: Option<String>,
+}
+
+impl ServerReport {
+    fn new(profile: &str, repo: &ProfileRepo, approvals: Option<&dyn ApprovalStore>) -> Self {
+        let settings = match ServeSettings::load(Some(profile), repo, approvals) {
+            Ok(settings) => settings,
+            Err(err) => {
+                return Self {
+                    lines: Vec::new(),
+                    json: Value::Null,
+                    problem: Some(format!("{err:#}")),
+                };
+            }
+        };
+        let (preview, problem) = match settings.preview(repo) {
+            Ok(preview) => (Some(preview), None),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        };
+        let config = &settings.config;
+        let toolsets = match &preview {
+            Some(preview) => preview.registry.enabled_toolsets().to_vec(),
+            None => config.toolsets.clone(),
+        };
+        let custom = preview.as_ref().map(|preview| {
+            let tools = &preview.options.custom_tools;
+            let registered = tools
+                .iter()
+                .filter(|tool| preview.registry.get(&tool.name).is_some())
+                .count();
+            (tools.len(), registered)
+        });
+        let tools = preview.as_ref().map(|preview| preview.registry.len());
+        let user_file = user_tools_file(repo);
+        let mut tools_files = vec![format!(
+            "{}{}",
+            user_file.display(),
+            if user_file.exists() {
+                ""
+            } else {
+                " (not found)"
+            }
+        )];
+        tools_files.extend(config.tools_file.iter().map(|p| p.display().to_string()));
+        let unknown = || "unknown, see the error below".to_owned();
+
+        let mut lines = vec![
+            ("Access", config.access.level.to_string()),
+            ("Approval", approval_text(&settings.approval)),
+        ];
+        if let Some(warning) = &settings.warning {
+            lines.push(("Warning", warning.clone()));
+        }
+        lines.extend([
+            (
+                "Local files",
+                preview
+                    .as_ref()
+                    .map_or_else(unknown, |preview| preview.files.describe_roots()),
+            ),
+            (
+                "Toolsets",
+                match (toolsets.is_empty(), config.dynamic_toolsets) {
+                    (true, true) => "on demand (none at start)".to_owned(),
+                    (false, true) => format!("{} (and others on demand)", toolsets.join(",")),
+                    _ if config.toolsets.is_empty() => format!("{} (default)", toolsets.join(",")),
+                    _ => toolsets.join(","),
+                },
+            ),
+            (
+                "Tools",
+                tools.map_or_else(unknown, |count| count.to_string()),
+            ),
+            (
+                "Custom tools",
+                custom.map_or_else(unknown, |(defined, registered)| {
+                    format!("{defined} defined, {registered} registered")
+                }),
+            ),
+            ("Tools files", tools_files.join(", ")),
+            (
+                "Request timeout",
+                format!("{} s", config.limits.timeout_secs()),
+            ),
+            (
+                "Response limit",
+                format!("{} bytes", config.limits.response_bytes()),
+            ),
+            (
+                "Log level",
+                log_level_text(config.limits.log_level.as_deref()),
+            ),
+        ]);
+        let json = json!({
+            "access": config.access.level,
+            "allow_path": config.access.allow_path,
+            "approval": approval_text(&settings.approval),
+            "warning": settings.warning,
+            "toolsets": toolsets,
+            "dynamic_toolsets": config.dynamic_toolsets,
+            "tools": tools,
+            "tools_file": config.tools_file,
+            "custom_tools": custom.map(|(defined, registered)| {
+                json!({"defined": defined, "registered": registered})
+            }),
+            "timeout": config.limits.timeout_secs(),
+            "max_response_bytes": config.limits.response_bytes(),
+            "log_level": config.limits.log_level,
+        });
+        Self {
+            lines,
+            json,
+            problem,
+        }
+    }
 }
 
 pub async fn status<V: KeyVerifier>(
     store: &dyn KeyStore,
     repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
     verifier: Option<&V>,
     ui: &mut dyn Ui,
     args: &StatusArgs,
@@ -369,7 +526,8 @@ pub async fn status<V: KeyVerifier>(
     validate_profile_name(profile)?;
     let saved = repo.get(profile)?;
     let settings = saved.clone().unwrap_or_default();
-    // Что мешает работе профиля; при непустом списке команда завершается ошибкой.
+    let server = ServerReport::new(profile, repo, approvals);
+    // Что не так с учётными данными; вместе с `server.problem` — причины ошибки команды.
     let mut problems: Vec<String> = Vec::new();
 
     let kind = settings.kind;
@@ -478,6 +636,9 @@ pub async fn status<V: KeyVerifier>(
         }
     };
 
+    let key_works = problems.is_empty();
+    problems.extend(server.problem);
+
     if args.json {
         let value = json!({
             "profile": profile,
@@ -492,9 +653,7 @@ pub async fn status<V: KeyVerifier>(
             "check": {"status": check_state, "detail": check_detail},
             "packages": settings.packages,
             "reports_bucket": settings.reports_bucket,
-            "allow_write": settings.writes_allowed(),
-            "allow_destructive": settings.allow_destructive,
-            "toolsets": settings.toolsets,
+            "server": server.json,
             "profiles_file": repo.path().display().to_string(),
             "problems": problems,
         });
@@ -540,39 +699,29 @@ pub async fn status<V: KeyVerifier>(
             "Reports bucket:  {}",
             settings.reports_bucket.as_deref().unwrap_or("-")
         ));
-        if saved.is_some() {
-            // Действующий уровень, как у `serve`: удаление подразумевает запись.
-            ui.say(&format!(
-                "Write:           {}",
-                yes_no(settings.writes_allowed())
-            ));
-            ui.say(&format!(
-                "Delete:          {}",
-                yes_no(settings.allow_destructive)
-            ));
-            let toolsets = if settings.toolsets.is_empty() {
-                "default".to_owned()
-            } else {
-                settings.toolsets.join(",")
-            };
-            ui.say(&format!("Toolsets:        {toolsets}"));
-        } else {
+        if saved.is_none() {
             ui.say("Settings:        none (read-only defaults)");
+        }
+        for (name, value) in &server.lines {
+            ui.say(&format!("{:<17}{value}", format!("{name}:")));
         }
         ui.say(&format!("Profiles:        {}", repo.path().display()));
     }
 
-    if !problems.is_empty() {
+    let problems = problems.join("; ");
+    if !key_works {
         let fix = match kind {
             ProfileKind::ServiceAccount => "--key-file <service-account.json>",
             ProfileKind::Gcloud => "--impersonate <SERVICE_ACCOUNT_EMAIL>",
             ProfileKind::Oauth => "--oauth-client <client_secret.json>",
         };
         bail!(
-            "profile `{profile}` is not ready: {}. Fix it with `play-console-mcp auth login \
-             --profile {profile} {fix}`",
-            problems.join("; ")
+            "profile `{profile}` is not ready: {problems}. Fix the sign-in with \
+             `play-console-mcp auth login --profile {profile} {fix}`"
         );
+    }
+    if !problems.is_empty() {
+        bail!("profile `{profile}` is not ready: {problems}");
     }
     Ok(())
 }
@@ -580,27 +729,67 @@ pub async fn status<V: KeyVerifier>(
 pub async fn logout(
     store: &dyn KeyStore,
     repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
     ui: &mut dyn Ui,
     profile: &str,
     forget: bool,
 ) -> anyhow::Result<()> {
-    logout_with(store, repo, ui, profile, forget, &TokenEndpoints::default()).await
+    logout_with(
+        store,
+        repo,
+        approvals,
+        ui,
+        profile,
+        forget,
+        &TokenEndpoints::default(),
+    )
+    .await
 }
 
 /// [`logout`] с подменёнными адресами Google (тесты).
 pub async fn logout_with(
     store: &dyn KeyStore,
     repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
     ui: &mut dyn Ui,
     profile: &str,
     forget: bool,
     endpoints: &TokenEndpoints,
 ) -> anyhow::Result<()> {
-    validate_profile_name(profile)?;
-    let kind = repo.get(profile)?.unwrap_or_default().kind;
-    if kind == ProfileKind::Oauth {
-        return logout_oauth(store, repo, ui, profile, forget, endpoints).await;
+    let kind = repo.settings(profile)?.kind;
+    let remove = async {
+        if kind == ProfileKind::Oauth {
+            remove_sign_in(store, ui, profile, forget, endpoints).await?;
+        } else {
+            remove_key(store, ui, profile, kind)?;
+        }
+        if forget {
+            remove_settings(repo, ui, profile)?;
+        }
+        Ok(())
+    };
+    if !forget {
+        return remove.await;
     }
+    // Одобренные права удаляются первыми. Если это не удалось, `remove` не начинается: вход
+    // не отзывается в Google, ключ и настройки остаются, команду можно повторить.
+    approval::forget_with(approvals, profile, || Ok::<_, anyhow::Error>(remove))
+        .with_context(|| {
+            format!(
+                "cannot remove the approved access of profile `{profile}`; nothing was removed, \
+                 run the command again"
+            )
+        })?
+        .await
+}
+
+/// Удаляет из хранилища ключ сервисного аккаунта, в том числе оставшийся у профиля gcloud.
+fn remove_key(
+    store: &dyn KeyStore,
+    ui: &mut dyn Ui,
+    profile: &str,
+    kind: ProfileKind,
+) -> anyhow::Result<()> {
     match store.delete(profile) {
         // Ключ, оставшийся от прежнего способа входа, тоже удаляется.
         Ok(()) if kind == ProfileKind::Gcloud => ui.say(&format!(
@@ -624,15 +813,14 @@ pub async fn logout_with(
         }
         Err(err) => return Err(err.into()),
     }
-    forget_settings(repo, ui, profile, forget)
+    Ok(())
 }
 
 /// Выход из профиля Google-аккаунта: запись удаляется из хранилища, а с `--forget` вход
 /// ещё и отзывается в Google. Без `--forget` не отзываем: отзыв снимает доступ OAuth-клиента
 /// к аккаунту целиком, в том числе у других профилей с тем же клиентом и аккаунтом.
-async fn logout_oauth(
+async fn remove_sign_in(
     store: &dyn KeyStore,
-    repo: &ProfileRepo,
     ui: &mut dyn Ui,
     profile: &str,
     forget: bool,
@@ -672,25 +860,18 @@ async fn logout_oauth(
         )),
         Err(err) => return Err(err.into()),
     }
-    forget_settings(repo, ui, profile, forget)
+    Ok(())
 }
 
 /// `--forget`: удаляет настройки профиля из `profiles.toml`.
-fn forget_settings(
-    repo: &ProfileRepo,
-    ui: &mut dyn Ui,
-    profile: &str,
-    forget: bool,
-) -> anyhow::Result<()> {
-    if forget {
-        if repo.remove(profile)? {
-            ui.say(&format!(
-                "Profile `{profile}` removed from {}.",
-                repo.path().display()
-            ));
-        } else {
-            ui.say(&format!("Profile `{profile}` has no saved settings."));
-        }
+fn remove_settings(repo: &ProfileRepo, ui: &mut dyn Ui, profile: &str) -> anyhow::Result<()> {
+    if repo.remove(profile)? {
+        ui.say(&format!(
+            "Profile `{profile}` removed from {}.",
+            repo.path().display()
+        ));
+    } else {
+        ui.say(&format!("Profile `{profile}` has no saved settings."));
     }
     Ok(())
 }
@@ -699,6 +880,9 @@ fn forget_settings(
 mod tests {
     use std::fs;
 
+    use mcp_kit::approval::testing::MemoryStore as Approvals;
+    use mcp_kit::settings::{Limits, ProfileConfig};
+    use mcp_kit::{AccessLevel, ProfileAccess};
     use play_console_api::auth::MemoryStore;
     use serde_json::{Value, json};
     use wiremock::matchers::{method, path};
@@ -707,7 +891,7 @@ mod tests {
     use super::*;
     use crate::browser::{BrowserDecision, SkipReason};
     use crate::profiles::DEFAULT_PROFILE;
-    use crate::testing::{generated_key, generated_key_json, service_account};
+    use crate::testing::{generated_key, generated_key_json, service_account, user_credential};
     use crate::ui::testing::ScriptedUi;
     use crate::verify::CHECK_PATH;
     use crate::verify::testing::FakeVerifier;
@@ -799,6 +983,7 @@ mod tests {
         let err = status(
             &s.store,
             &s.repo,
+            None,
             Some(&verifier()),
             &mut ui,
             &status_args("ci", true, false),
@@ -850,7 +1035,9 @@ mod tests {
             saved.reports_bucket.as_deref(),
             Some("pubsite_prod_rev_0123456789")
         );
-        assert!(!saved.allow_write);
+        // Новый профиль: только чтение, наборы по запросу.
+        assert_eq!(saved.config(), ProfileSettings::new_profile().config());
+        assert_eq!(saved.config().access, ProfileAccess::read_only());
         // Ключ в файл профилей не пишется.
         let file = fs::read_to_string(s.repo.path()).unwrap();
         assert!(!file.contains("PRIVATE KEY"), "{file}");
@@ -860,6 +1047,7 @@ mod tests {
         status(
             &s.store,
             &s.repo,
+            None,
             Some(&verifier()),
             &mut ui,
             &status_args("ci", true, false),
@@ -882,13 +1070,14 @@ mod tests {
             out.contains("Packages:        com.example.app, com.example.other"),
             "{out}"
         );
-        assert!(out.contains("Write:           no"), "{out}");
+        assert!(out.contains("Access:          read"), "{out}");
 
         // Без --check — без запроса; --json — объект.
         let mut ui = ScriptedUi::default();
         status::<FakeVerifier>(
             &s.store,
             &s.repo,
+            None,
             None,
             &mut ui,
             &status_args("ci", false, true),
@@ -906,7 +1095,7 @@ mod tests {
         assert_eq!(value["key_stored"], json!(true));
 
         let mut ui = ScriptedUi::default();
-        logout(&s.store, &s.repo, &mut ui, "ci", false)
+        logout(&s.store, &s.repo, None, &mut ui, "ci", false)
             .await
             .unwrap();
         assert!(!s.store.contains("ci").unwrap());
@@ -915,6 +1104,7 @@ mod tests {
         let err = status::<FakeVerifier>(
             &s.store,
             &s.repo,
+            None,
             None,
             &mut ui,
             &status_args("ci", false, false),
@@ -935,11 +1125,372 @@ mod tests {
 
         // Повторный logout — не ошибка; --forget удаляет настройки.
         let mut ui = ScriptedUi::default();
-        logout(&s.store, &s.repo, &mut ui, "ci", true)
+        logout(&s.store, &s.repo, None, &mut ui, "ci", true)
             .await
             .unwrap();
         assert!(ui.text().contains("No service account key stored"));
         assert_eq!(s.repo.get("ci").unwrap(), None);
+    }
+
+    /// Настройки, которые отличаются от настроек нового профиля всем.
+    fn custom_config(dir: &std::path::Path) -> ProfileConfig {
+        ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Write, vec![dir.to_owned()]),
+            toolsets: vec!["listing".into()],
+            dynamic_toolsets: false,
+            tools_file: vec![dir.join("my-tools.toml")],
+            limits: Limits {
+                timeout: Some(15),
+                max_response_bytes: Some(4096),
+                log_level: Some("debug".into()),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn login_and_logout_keep_the_settings_and_the_approval() {
+        use crate::oauth_login::testing::PasteUi;
+        use crate::testing::oauth_client_file;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "ya29.login-token",
+                "expires_in": 3599,
+                "refresh_token": "test-refresh-from-login",
+                "scope": play_console_api::oauth::SCOPES.join(" "),
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        let endpoints = TokenEndpoints {
+            token_url: Some(format!("{}/token", server.uri())),
+            revoke_url: Some(format!("{}/revoke", server.uri())),
+            auth_url: Some(format!("{}/auth", server.uri())),
+        };
+        let s = setup();
+        let dir = s.dir.path().canonicalize().unwrap();
+        let (key_file, _) = s.key_file("sa.json", "test-project");
+        let client_file = dir.join("client_secret_test.json");
+        fs::write(&client_file, oauth_client_file()).unwrap();
+        let gcloud = dir.join("gcloud");
+        fs::write(&gcloud, "").unwrap();
+
+        let config = custom_config(&dir);
+        let mut settings = ProfileSettings::default();
+        settings.set_config(&config);
+        s.repo.upsert("ci", settings).unwrap();
+        let approvals = Approvals::default();
+        approvals.save("ci", &config.access).unwrap();
+
+        // Каждый вход меняет тип профиля, но не настройки сервера; выход тоже.
+        for (login_args, kind) in [
+            (
+                LoginArgs {
+                    key_file: Some(key_file.clone()),
+                    ..args("ci")
+                },
+                ProfileKind::ServiceAccount,
+            ),
+            (
+                LoginArgs {
+                    impersonate: Some(service_account("test-project")),
+                    gcloud: Some(gcloud),
+                    ..args("ci")
+                },
+                ProfileKind::Gcloud,
+            ),
+            (
+                LoginArgs {
+                    oauth_client: Some(client_file),
+                    no_browser: true,
+                    ..args("ci")
+                },
+                ProfileKind::Oauth,
+            ),
+        ] {
+            let source = if login_args.key_file.is_some() {
+                KeySource::File(&key_file)
+            } else {
+                ask()
+            };
+            login_with(
+                &s.store,
+                &s.repo,
+                Some(&verifier()),
+                &mut PasteUi(ScriptedUi::default()),
+                &login_args,
+                source,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            let saved = s.repo.get("ci").unwrap().unwrap();
+            assert_eq!(saved.kind, kind);
+            assert_eq!(saved.config(), config);
+            logout_with(
+                &s.store,
+                &s.repo,
+                Some(&approvals),
+                &mut ScriptedUi::default(),
+                "ci",
+                false,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert!(!s.store.contains("ci").unwrap());
+            assert_eq!(s.repo.get("ci").unwrap().unwrap().config(), config);
+            assert_eq!(approvals.load("ci").unwrap(), Some(config.access.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn forget_removes_the_approval_before_anything_else() {
+        for kind in [
+            ProfileKind::ServiceAccount,
+            ProfileKind::Gcloud,
+            ProfileKind::Oauth,
+        ] {
+            let server = MockServer::start().await;
+            let revoked = u64::from(kind == ProfileKind::Oauth);
+            let revoke = Mock::given(method("POST"))
+                .and(path("/revoke"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(revoked);
+            let endpoints = TokenEndpoints {
+                revoke_url: Some(format!("{}/revoke", server.uri())),
+                ..TokenEndpoints::default()
+            };
+            let s = setup();
+            let mut settings = ProfileSettings {
+                kind,
+                allow_write: true,
+                ..ProfileSettings::default()
+            };
+            if kind == ProfileKind::Oauth {
+                let credential = user_credential(play_console_api::oauth::SCOPES);
+                settings.remember_oauth(&credential);
+                s.store.set_user("ci", &credential).unwrap();
+            } else {
+                s.store.set("ci", &generated_key("test-project")).unwrap();
+            }
+            s.repo.upsert("ci", settings.clone()).unwrap();
+            let access = settings.config().access;
+            let mut approvals = Approvals::default();
+            approvals.save("ci", &access).unwrap();
+            approvals.save("other", &access).unwrap();
+
+            // Одобрение не удалилось — ничего не удалено и вход не отозван.
+            approvals.broken = true;
+            let mut ui = ScriptedUi::default();
+            let err = logout_with(
+                &s.store,
+                &s.repo,
+                Some(&approvals),
+                &mut ui,
+                "ci",
+                true,
+                &endpoints,
+            )
+            .await
+            .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains("nothing was removed"), "{err}");
+            assert!(err.contains("locked"), "{err}");
+            assert_eq!(ui.text(), "");
+            assert!(s.store.contains("ci").unwrap());
+            assert_eq!(s.repo.get("ci").unwrap(), Some(settings));
+            assert!(server.received_requests().await.unwrap().is_empty());
+
+            // Повтор после сбоя удаляет всё, чужое одобрение остаётся.
+            approvals.broken = false;
+            server.register(revoke).await;
+            logout_with(
+                &s.store,
+                &s.repo,
+                Some(&approvals),
+                &mut ScriptedUi::default(),
+                "ci",
+                true,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert_eq!(approvals.load("ci").unwrap(), None);
+            assert!(approvals.load("other").unwrap().is_some());
+            assert!(!s.store.contains("ci").unwrap());
+            assert_eq!(s.repo.get("ci").unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn forget_removes_the_approval_of_a_profile_missing_from_the_file() {
+        let s = setup();
+        let approvals = Approvals::default();
+        approvals
+            .save("ci", &ProfileAccess::new(AccessLevel::Write, vec![]))
+            .unwrap();
+        let mut ui = ScriptedUi::default();
+        logout(&s.store, &s.repo, Some(&approvals), &mut ui, "ci", true)
+            .await
+            .unwrap();
+        assert!(ui.text().contains("has no saved settings"), "{}", ui.text());
+        assert_eq!(approvals.load("ci").unwrap(), None);
+    }
+
+    /// `auth status` профиля `ci`: текст, JSON и ошибка команды.
+    async fn status_of(s: &Setup, approvals: Option<&Approvals>) -> (String, Value, String) {
+        let approvals = approvals.map(|store| store as &dyn ApprovalStore);
+        let mut error = String::new();
+        let mut texts = Vec::new();
+        for json in [false, true] {
+            let mut ui = ScriptedUi::default();
+            let args = status_args("ci", false, json);
+            let result =
+                status::<FakeVerifier>(&s.store, &s.repo, approvals, None, &mut ui, &args).await;
+            error = result.err().map(|err| err.to_string()).unwrap_or_default();
+            texts.push(ui.text());
+        }
+        let json = serde_json::from_str(&texts[1]).unwrap();
+        (texts.remove(0), json, error)
+    }
+
+    #[tokio::test]
+    async fn status_shows_the_settings_in_effect() {
+        let s = setup();
+        s.store.set("ci", &generated_key("test-project")).unwrap();
+        let (out, json, err) = status_of(&s, None).await;
+        assert_eq!(err, "");
+        for line in [
+            "Settings:        none (read-only defaults)",
+            "Access:          read",
+            "Approval:        not used on this platform",
+            "Toolsets:        apps,releases,reviews,vitals (default)",
+            "Custom tools:    0 defined, 0 registered",
+            "tools.toml (not found)",
+            "Request timeout: 60 s",
+            "Response limit:  262144 bytes",
+            "Log level:       RUST_LOG, otherwise warn",
+        ] {
+            assert!(out.contains(line), "{line}: {out}");
+        }
+        assert_eq!(json["server"]["access"], json!("read"));
+        assert_eq!(json["server"]["timeout"], json!(60));
+        assert_eq!(json["server"]["log_level"], Value::Null);
+
+        let extra = s.dir.path().join("builds");
+        fs::create_dir(&extra).unwrap();
+        let extra = extra.canonicalize().unwrap();
+        let mine = s.dir.path().join("mine.toml");
+        fs::write(&mine, crate::cli::tools::tests::SAMPLE).unwrap();
+        let mut settings = ProfileSettings::default();
+        let mut config = ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Destructive, vec![extra.clone()]),
+            toolsets: vec!["all".into()],
+            tools_file: vec![mine.clone()],
+            limits: Limits {
+                timeout: Some(15),
+                max_response_bytes: Some(4096),
+                log_level: Some("debug".into()),
+            },
+            ..ProfileConfig::default()
+        };
+        settings.set_config(&config);
+        s.repo.upsert("ci", settings.clone()).unwrap();
+
+        // Действуют только одобренные права; инструмент записи определён, но зарегистрирован
+        // только вместе с правом записи. На Windows canonicalize даёт verbatim-путь, а в
+        // выводе он без префикса.
+        let directory = extra.display().to_string();
+        let directory = directory.strip_prefix(r"\\?\").unwrap_or(&directory);
+        let approvals = Approvals::default();
+        let (out, json, err) = status_of(&s, Some(&approvals)).await;
+        assert_eq!(err, "");
+        for line in [
+            "Access:          read",
+            "Approval:        not approved on this Mac",
+            "Warning:         profile `ci`",
+            "Custom tools:    2 defined, 1 registered",
+            "mine.toml",
+            "Request timeout: 15 s",
+            "Response limit:  4096 bytes",
+            "Log level:       debug",
+        ] {
+            assert!(out.contains(line), "{line}: {out}");
+        }
+        assert!(!out.contains(directory), "{out}");
+        assert_eq!(json["server"]["access"], json!("read"));
+        assert_eq!(json["server"]["allow_path"], json!([]));
+        assert_eq!(json["server"]["custom_tools"]["registered"], json!(1));
+        assert_eq!(json["ready"], json!(true));
+
+        approvals
+            .save("ci", &ProfileAccess::new(AccessLevel::Write, vec![]))
+            .unwrap();
+        let (out, _, _) = status_of(&s, Some(&approvals)).await;
+        assert!(out.contains("Access:          write"), "{out}");
+        assert!(
+            out.contains("Approval:        only `write` is approved on this Mac"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Custom tools:    2 defined, 2 registered"),
+            "{out}"
+        );
+
+        approvals.save("ci", &config.access).unwrap();
+        let (out, json, _) = status_of(&s, Some(&approvals)).await;
+        assert!(out.contains("Access:          destructive"), "{out}");
+        assert!(
+            out.contains("Approval:        approved on this Mac"),
+            "{out}"
+        );
+        assert!(!out.contains("Warning:"), "{out}");
+        assert!(out.contains(directory), "{out}");
+        assert_eq!(json["server"]["allow_path"], json!([extra]));
+        assert_eq!(
+            json["server"]["toolsets"].as_array().unwrap().len(),
+            play_console_api::spec::toolsets().len()
+        );
+
+        // Наборы по запросу: при запуске только пять инструментов для поиска и наборов.
+        config.toolsets = vec![];
+        config.dynamic_toolsets = true;
+        config.tools_file = vec![];
+        settings.set_config(&config);
+        s.repo.upsert("ci", settings.clone()).unwrap();
+        let (out, json, _) = status_of(&s, Some(&approvals)).await;
+        assert!(
+            out.contains("Toolsets:        on demand (none at start)"),
+            "{out}"
+        );
+        assert!(out.contains("Tools:           5\n"), "{out}");
+        assert_eq!(json["server"]["dynamic_toolsets"], json!(true));
+
+        // Настройки, с которыми сервер не запустится: видно почему и где их исправить.
+        fs::write(&mine, "[[tools]]\nname = \"x\"\n").unwrap();
+        config.tools_file = vec![mine];
+        settings.set_config(&config);
+        s.repo.upsert("ci", settings).unwrap();
+        let (out, json, err) = status_of(&s, Some(&approvals)).await;
+        assert!(err.contains("mine.toml"), "{err}");
+        assert!(err.contains("play-console-mcp ui"), "{err}");
+        assert!(!err.contains("auth login"), "{err}");
+        assert!(out.contains("Access:          destructive"), "{out}");
+        assert!(out.contains("Tools:           unknown"), "{out}");
+        assert_eq!(json["ready"], json!(false));
+        assert!(json["problems"].to_string().contains("mine.toml"), "{json}");
+        assert_eq!(json["server"]["tools"], Value::Null);
+
+        let broken = ProfileSettings {
+            toolsets: vec!["nope".into()],
+            ..ProfileSettings::default()
+        };
+        s.repo.upsert("ci", broken).unwrap();
+        let (_, _, err) = status_of(&s, None).await;
+        assert!(err.contains("unknown toolset `nope`"), "{err}");
     }
 
     #[tokio::test]
@@ -1172,6 +1723,7 @@ mod tests {
         let saved = s.repo.get("me").unwrap().unwrap();
         assert_eq!(saved.kind, ProfileKind::Oauth);
         assert_eq!(saved.client_email, None);
+        assert_eq!(saved.config(), ProfileSettings::new_profile().config());
         let file = fs::read_to_string(s.repo.path()).unwrap();
         assert!(file.contains("type = \"oauth\""), "{file}");
         assert!(!file.contains("refresh"), "{file}");
@@ -1181,6 +1733,7 @@ mod tests {
         status(
             &s.store,
             &s.repo,
+            None,
             Some(&verifier()),
             &mut ui,
             &status_args("me", true, false),
@@ -1203,6 +1756,7 @@ mod tests {
             &s.store,
             &s.repo,
             None,
+            None,
             &mut ui,
             &status_args("me", false, true),
         )
@@ -1216,7 +1770,7 @@ mod tests {
 
         // Без --forget вход только удаляется из хранилища, без отзыва.
         let mut ui = ScriptedUi::default();
-        logout_with(&s.store, &s.repo, &mut ui, "me", false, &endpoints)
+        logout_with(&s.store, &s.repo, None, &mut ui, "me", false, &endpoints)
             .await
             .unwrap();
         assert!(ui.text().contains("keeps access"), "{}", ui.text());
@@ -1224,6 +1778,7 @@ mod tests {
         let err = status::<FakeVerifier>(
             &s.store,
             &s.repo,
+            None,
             None,
             &mut ScriptedUi::default(),
             &status_args("me", false, false),
@@ -1235,7 +1790,7 @@ mod tests {
         // С --forget вход отзывается в Google и профиль удаляется.
         s.store.set_user("me", &stored).unwrap();
         let mut ui = ScriptedUi::default();
-        logout_with(&s.store, &s.repo, &mut ui, "me", true, &endpoints)
+        logout_with(&s.store, &s.repo, None, &mut ui, "me", true, &endpoints)
             .await
             .unwrap();
         assert!(ui.text().contains("revoked"), "{}", ui.text());
@@ -1296,6 +1851,7 @@ mod tests {
         assert!(!s.store.contains("work").unwrap());
         let saved = s.repo.get("work").unwrap().unwrap();
         assert_eq!(saved.kind, ProfileKind::Gcloud);
+        assert_eq!(saved.config(), ProfileSettings::new_profile().config());
         assert_eq!(saved.gcloud.as_deref(), Some(gcloud.as_path()));
         assert_eq!(saved.project_id.as_deref(), Some("test-project"));
         assert_eq!(saved.packages, ["com.example.app"]);
@@ -1306,6 +1862,7 @@ mod tests {
         status(
             &s.store,
             &s.repo,
+            None,
             Some(&verifier()),
             &mut ui,
             &status_args("work", true, false),
@@ -1324,6 +1881,7 @@ mod tests {
         status::<FakeVerifier>(
             &s.store,
             &s.repo,
+            None,
             None,
             &mut ui,
             &status_args("work", false, true),
@@ -1381,6 +1939,7 @@ mod tests {
             &s.store,
             &s.repo,
             None,
+            None,
             &mut ScriptedUi::default(),
             &status_args("work", false, false),
         )
@@ -1394,7 +1953,7 @@ mod tests {
         );
 
         let mut ui = ScriptedUi::default();
-        logout(&s.store, &s.repo, &mut ui, "work", true)
+        logout(&s.store, &s.repo, None, &mut ui, "work", true)
             .await
             .unwrap();
         let out = ui.text();
@@ -1565,6 +2124,7 @@ mod tests {
         status(
             &s.store,
             &s.repo,
+            None,
             Some(&api),
             &mut ui,
             &status_args(DEFAULT_PROFILE, true, false),

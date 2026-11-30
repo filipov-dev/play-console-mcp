@@ -7,10 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 use super::{
     Existing, RegisterOptions, Registration, Scope, ServerSpec, confirm_foreign_replacement,
+    is_own_command,
 };
 use crate::ui::Ui;
 
@@ -45,9 +46,10 @@ pub struct PreviousEntry {
     pub existing: Existing,
 }
 
-/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются; если
-/// `[mcp_servers.<имя>]` уже есть, таблица очищается и заполняется заново на том же месте
-/// (с теми же комментариями над заголовком).
+/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются. Если
+/// запись `<имя>` уже есть, она остаётся на своём месте (с комментариями над заголовком): у
+/// своей записи прочие поля (`env`, таймауты, `enabled`) сохраняются, чужая заменяется
+/// целиком.
 pub fn apply_entry(
     doc: &mut DocumentMut,
     spec: &ServerSpec,
@@ -63,57 +65,73 @@ pub fn apply_entry(
         .as_table_mut()
         .context("`mcp_servers` in the Codex config is not a table; edit it manually")?;
 
-    let mut args = Array::new();
-    for arg in &spec.args {
-        args.push(arg.as_str());
-    }
-
-    let previous = match servers.get_mut(&spec.name) {
-        Some(Item::Table(table)) => {
-            let old_args: Vec<String> = table
-                .get("args")
-                .and_then(Item::as_array)
-                .map(|array| {
-                    array
-                        .iter()
-                        .filter_map(|arg| arg.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let previous = PreviousEntry {
-                keys: table.iter().map(|(key, _)| key.to_owned()).collect(),
-                existing: Existing::classify(
-                    table.get("command").and_then(Item::as_str),
-                    old_args.iter().map(String::as_str),
-                    &spec.profile,
-                ),
-            };
-            table.clear();
-            table.insert("command", value(spec.command.as_str()));
-            table.insert("args", value(args));
-            Some(previous)
-        }
-        Some(other) => {
-            let previous = PreviousEntry {
-                keys: vec![format!("<{}>", other.type_name())],
-                existing: Existing::Foreign,
-            };
-            *other = Item::Table(new_entry(spec, args));
-            Some(previous)
+    let Some(item) = servers.get_mut(&spec.name) else {
+        servers.insert(&spec.name, new_entry(spec));
+        return Ok(None);
+    };
+    let previous = match item.as_table_like_mut() {
+        Some(entry) => {
+            let args = entry.get("args").and_then(Item::as_array);
+            let existing = Existing::classify(
+                entry.get("command").and_then(Item::as_str),
+                args.into_iter().flatten().filter_map(Value::as_str),
+                &spec.profile,
+            );
+            let keys = entry.iter().map(|(key, _)| key.to_owned()).collect();
+            if existing == Existing::Foreign {
+                entry.clear();
+            }
+            set_command(entry, spec);
+            PreviousEntry { keys, existing }
         }
         None => {
-            servers.insert(&spec.name, Item::Table(new_entry(spec, args)));
-            None
+            let keys = vec![format!("<{}>", item.type_name())];
+            *item = new_entry(spec);
+            PreviousEntry {
+                keys,
+                existing: Existing::Foreign,
+            }
         }
     };
-    Ok(previous)
+    Ok(Some(previous))
 }
 
-fn new_entry(spec: &ServerSpec, args: Array) -> Table {
+fn new_entry(spec: &ServerSpec) -> Item {
     let mut table = Table::new();
-    table.insert("command", value(spec.command.as_str()));
-    table.insert("args", value(args));
-    table
+    set_command(&mut table, spec);
+    Item::Table(table)
+}
+
+/// Меняет в записи только `command` и `args`. Одинаковые значения не переписываются: у них
+/// остаётся своё форматирование.
+fn set_command(entry: &mut dyn TableLike, spec: &ServerSpec) {
+    if entry.get("command").and_then(Item::as_str) != Some(spec.command.as_str()) {
+        set_value(entry, "command", spec.command.as_str().into());
+    }
+    let same_args = entry
+        .get("args")
+        .and_then(Item::as_array)
+        .is_some_and(|args| {
+            args.iter()
+                .map(Value::as_str)
+                .eq(spec.args.iter().map(|arg| Some(arg.as_str())))
+        });
+    if !same_args {
+        set_value(entry, "args", Array::from_iter(&spec.args).into());
+    }
+}
+
+/// Меняет значение поля, сохраняя комментарий в его строке.
+fn set_value(entry: &mut dyn TableLike, key: &str, mut new: Value) {
+    match entry.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+        }
+        None => {
+            entry.insert(key, Item::Value(new));
+        }
+    }
 }
 
 /// Запись сервера в виде TOML для показа пользователю.
@@ -161,11 +179,15 @@ pub fn register(
         render_entry(spec)?.trim_end()
     );
     if let Some(previous) = &previous {
-        message.push_str(&format!(
-            "\n\nIt replaces the existing `{name}` entry ({}; keys: {}).",
-            previous.existing.describe(),
-            previous.keys.join(", ")
-        ));
+        let (existing, keys) = (previous.existing.describe(), previous.keys.join(", "));
+        message.push_str(&if previous.existing == Existing::Foreign {
+            format!("\n\nIt replaces the existing `{name}` entry ({existing}; keys: {keys}).")
+        } else {
+            format!(
+                "\n\nIt updates `command` and `args` of the existing `{name}` entry \
+                 ({existing}; keys: {keys}) and keeps the rest."
+            )
+        });
     }
     ui.say(&message);
     let replaces_other = previous
@@ -203,6 +225,41 @@ pub fn register(
             .with_context(|| format!("failed to create {}", codex_home.display()))?;
     }
     // Запись по исходному пути (а не через rename), чтобы не сломать symlink на dotfiles.
+    fs::write(&path, updated).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(Registration::Changed)
+}
+
+/// Меняет в своей записи только `command` и `args`: окружение, `enabled` и остальное
+/// остаются. Записи нет, или она запускает не `play-console-mcp`, — ошибка.
+pub fn repair(codex_home: &Path, spec: &ServerSpec) -> anyhow::Result<Registration> {
+    let path = config_path(codex_home);
+    let original =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut doc: DocumentMut = original
+        .parse()
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let entry = doc
+        .get_mut("mcp_servers")
+        .and_then(|servers| servers.get_mut(&spec.name))
+        .and_then(Item::as_table_like_mut)
+        .filter(|entry| {
+            entry
+                .get("command")
+                .and_then(Item::as_str)
+                .is_some_and(is_own_command)
+        })
+        .with_context(|| {
+            format!(
+                "{} has no MCP server `{}` that runs play-console-mcp",
+                path.display(),
+                spec.name
+            )
+        })?;
+    set_command(entry, spec);
+    let updated = doc.to_string();
+    if updated == original {
+        return Ok(Registration::UpToDate);
+    }
     fs::write(&path, updated).with_context(|| format!("failed to write {}", path.display()))?;
     Ok(Registration::Changed)
 }
@@ -304,17 +361,62 @@ model = "gpt-5-mini"
     }
 
     #[test]
-    fn replaces_entry_and_preserves_everything_else() {
+    fn updates_own_entry_and_preserves_everything_else() {
         let mut doc: DocumentMut = EXISTING.parse().unwrap();
         let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
         assert_eq!(previous.keys, ["command", "args", "env"]);
         assert_eq!(previous.existing, Existing::SameProfile);
-        let expected = EXISTING.replace(
-            "command = \"/opt/homebrew/bin/play-console-mcp\"\nargs = [\"serve\", \"--profile\", \"default\"]\nenv = { SOME = \"old-value\" }\n",
-            "command = \"/usr/local/bin/play-console-mcp\"\nargs = [\"serve\", \"--profile\", \"default\"]\n",
+        let expected = EXISTING.replacen(
+            "/opt/homebrew/bin/play-console-mcp",
+            "/usr/local/bin/play-console-mcp",
+            1,
         );
         assert_ne!(expected, EXISTING);
         assert_eq!(doc.to_string(), expected);
+    }
+
+    #[test]
+    fn own_entry_keeps_its_other_fields_and_comments() {
+        let old = r#"# ours
+[mcp_servers.play-console]
+# installed by hand
+command = "/usr/local/bin/play-console-mcp"  # path
+args = ["serve", "--profile", "default", "--allow-write"]  # old flags
+startup_timeout_sec = 30  # slow disk
+
+[mcp_servers.play-console.env]
+RUST_LOG = "info"  # logs
+"#;
+        let mut doc: DocumentMut = old.parse().unwrap();
+        apply_entry(&mut doc, &spec()).unwrap();
+        assert_eq!(doc.to_string(), old.replace(", \"--allow-write\"", ""));
+
+        // Запись другого профиля тоже своя, а чужая заменяется целиком.
+        let other = old.replace("\"default\"", "\"work\"");
+        let mut doc: DocumentMut = other.parse().unwrap();
+        let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
+        assert_eq!(previous.existing, Existing::OtherProfile("work".into()));
+        assert_eq!(doc.to_string(), old.replace(", \"--allow-write\"", ""));
+        let foreign = old.replace("/usr/local/bin/play-console-mcp", "npx");
+        let mut doc: DocumentMut = foreign.parse().unwrap();
+        let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
+        assert_eq!(previous.existing, Existing::Foreign);
+        let text = doc.to_string();
+        assert!(
+            !text.contains("env") && !text.contains("startup_timeout_sec"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn entry_with_the_same_command_is_not_reformatted() {
+        let old = r#"[mcp_servers]
+play-console = { command = "/usr/local/bin/play-console-mcp", args = [ "serve", "--profile", "default" ], enabled = false }
+"#;
+        let mut doc: DocumentMut = old.parse().unwrap();
+        let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
+        assert_eq!(previous.existing, Existing::SameProfile);
+        assert_eq!(doc.to_string(), old);
     }
 
     #[test]
@@ -352,8 +454,9 @@ model = "gpt-5-mini"
             let text = ui.text();
             assert!(
                 text.contains(
-                    "replaces the existing `play-console` entry (play-console-mcp, the same \
-                     profile; keys: command, args, env)"
+                    "updates `command` and `args` of the existing `play-console` entry \
+                     (play-console-mcp, the same profile; keys: command, args, env) and keeps \
+                     the rest"
                 ),
                 "{text}"
             );
@@ -450,6 +553,65 @@ model = "gpt-5-mini"
         let outcome = register(&mut ui, dir.path(), &target, options).unwrap();
         assert_eq!(outcome, Registration::Changed);
         assert!(!read(dir.path()).contains("some-google-play-server"));
+    }
+
+    #[test]
+    fn repair_changes_only_the_command_of_own_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config_path(dir.path());
+        fs::write(&path, EXISTING).unwrap();
+        assert_eq!(repair(dir.path(), &spec()).unwrap(), Registration::Changed);
+        let text = read(dir.path());
+        assert_eq!(
+            text,
+            EXISTING.replacen(
+                "/opt/homebrew/bin/play-console-mcp",
+                "/usr/local/bin/play-console-mcp",
+                1
+            )
+        );
+        assert_eq!(repair(dir.path(), &spec()).unwrap(), Registration::UpToDate);
+
+        for name in ["other_play", "missing"] {
+            let target = ServerSpec {
+                name: name.into(),
+                ..spec()
+            };
+            assert!(repair(dir.path(), &target).is_err(), "{name}");
+        }
+        assert_eq!(read(dir.path()), text);
+
+        // Встроенная таблица тоже сохраняет остальные поля.
+        fs::write(
+            &path,
+            "[mcp_servers]\nplay-console = { command = \"play-console-mcp\", args = [\"serve\", \"--allow-write\"], enabled = false }\n",
+        )
+        .unwrap();
+        repair(dir.path(), &spec()).unwrap();
+        let text = read(dir.path());
+        assert!(
+            text.contains(r#"args = ["serve", "--profile", "default"]"#)
+                && text.contains("enabled = false"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn same_profile_entry_with_old_flags_is_replaced_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = EXISTING.replace(
+            "args = [\"serve\", \"--profile\", \"default\"]",
+            "args = [\"serve\", \"--profile\", \"default\", \"--allow-write\", \"--toolsets\", \"apps\", \"--dynamic-toolsets\"]",
+        );
+        assert_ne!(old, EXISTING);
+        fs::write(config_path(dir.path()), old).unwrap();
+        let outcome = register(&mut ScriptedUi::default(), dir.path(), &spec(), yes()).unwrap();
+        assert_eq!(outcome, Registration::Changed);
+        let text = read(dir.path());
+        assert!(
+            !text.contains("--allow-write") && !text.contains("toolsets"),
+            "{text}"
+        );
     }
 
     #[test]

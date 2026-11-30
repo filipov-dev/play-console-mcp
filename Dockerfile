@@ -1,15 +1,19 @@
-# play-console-mcp в HTTP-режиме (serve --http).
+# play-console-mcp в HTTP-режиме (serve --http-config).
 #
 #   docker build -t play-console-mcp .
 #   docker run --rm -p 127.0.0.1:8768:8768 \
-#     -v "$PWD/tokens.toml:/etc/play-console-mcp/tokens.toml:ro" \
+#     -v "$PWD/http.toml:/etc/play-console-mcp/http.toml:ro" \
 #     -v "$PWD/service-account.json:/run/secrets/play-console-key:ro" \
 #     play-console-mcp
 #
+# Все настройки — в http.toml (пример — http.example.toml): его должен читать пользователь
+# контейнера (uid 10001). Файла по умолчанию в образе нет: без токенов доступа клиентов
+# сервер не запускается. В http.toml — только SHA-256 этих токенов, клиенты MCP присылают
+# сами токены в заголовке Authorization.
+#
 # Ключ сервисного аккаунта в образ не попадает: он монтируется файлом секрета
 # (/run/secrets/play-console-key) с правами 0600 или 0400, владелец — пользователь
-# контейнера (uid 10001). Клиенты MCP приходят со своими токенами доступа в заголовке
-# Authorization; в tokens.toml — только SHA-256 этих токенов. Подробности — docs/http.md.
+# контейнера. Подробности — docs/http.md.
 #
 # Бинарник собирается в Alpine статически (musl, без libdbus и OpenSSL), как бинарники
 # релизов. Итоговый образ — минимальный alpine: из пакетов только корневые сертификаты
@@ -55,7 +59,7 @@ RUN apk add --no-cache ca-certificates \
 COPY --from=build /usr/local/bin/play-console-mcp /usr/local/bin/play-console-mcp
 RUN /usr/local/bin/play-console-mcp --version
 
-# Непривилегированный пользователь; без --allow-path сервер файлов не пишет, образ можно
+# Непривилегированный пользователь; без allow_path сервер файлов не пишет, образ можно
 # запускать read-only.
 USER 10001:10001
 EXPOSE 8768
@@ -64,9 +68,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:8768/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/play-console-mcp"]
-# Внутри контейнера слушаем все интерфейсы; на хосте публикуйте порт только на loopback
-# (-p 127.0.0.1:8768:8768) или за TLS reverse proxy. Если у всех токенов
-# google_token = "client", ключ серверу не нужен: уберите --key-file.
-CMD ["serve", "--http", "--listen", "0.0.0.0:8768", \
-     "--access-tokens", "/etc/play-console-mcp/tokens.toml", \
-     "--key-file", "/run/secrets/play-console-key"]
+# Внутри контейнера сервер должен слушать все интерфейсы (listen = "0.0.0.0:8768" в
+# http.toml); на хосте публикуйте порт только на loopback (-p 127.0.0.1:8768:8768) или за
+# TLS reverse proxy.
+CMD ["serve", "--http-config", "/etc/play-console-mcp/http.toml"]

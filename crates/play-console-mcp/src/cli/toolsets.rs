@@ -14,9 +14,10 @@ use play_console_mcp_core::{CompositeTool, available_toolsets, composite};
 #[command(after_help = "\
 READ, WRITE and DESTRUCTIVE count the tools of each access level, including composite tools \
 (several API calls, such as bundle_upload or release_status) and tools that upload or \
-download files. A read-only server registers the READ tools of its toolsets, --allow-write \
-adds the WRITE tools and --allow-destructive the DESTRUCTIVE ones. DEFAULT marks the \
-toolsets enabled without --toolsets; `--toolsets all` enables every toolset. \
+download files. A read-only profile registers the READ tools of its toolsets, write access \
+also the WRITE tools, and destructive access all of them. DEFAULT marks the toolsets enabled \
+when nothing is chosen in the settings and toolsets on demand are off. Choose the access and \
+toolsets with `play-console-mcp ui` (tab 2, Settings); in HTTP mode, in the HTTP config file. \
 `api_search` and `api_request` are always registered and are not counted.")]
 pub struct ToolsetsArgs {}
 

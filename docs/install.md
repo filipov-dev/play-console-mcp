@@ -1,6 +1,6 @@
 # Установка и обновление
 
-`play-console-mcp` — один бинарник: и MCP-сервер (`serve`), и CLI для настройки (`connect`, `auth`, `key exec`, `tools`, `toolsets`). Готовые сборки есть для macOS, Linux и Windows.
+`play-console-mcp` — один бинарник: и MCP-сервер (`serve`), и CLI для настройки (`connect`, `auth`, `key exec`, `call`, `ui`, `toolsets`, `tools`). Готовые сборки есть для macOS, Linux и Windows.
 
 ## Платформы
 
@@ -73,7 +73,7 @@ brew update && brew upgrade filipov-dev/tap/play-console-mcp
 brew uninstall filipov-dev/tap/play-console-mcp
 ```
 
-`connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `play-console-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/play-console-mcp`, которая переживает `brew upgrade`. Если в записи клиента путь внутри `Cellar` (с номером версии), после обновления повторите `connect`.
+На macOS `connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `play-console-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/play-console-mcp`, и после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `play-console-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v play-console-mcp`.
 
 ## Готовый архив
 
@@ -171,14 +171,14 @@ cargo install --path crates/play-console-mcp
 ```bash
 play-console-mcp --version
 play-console-mcp toolsets          # наборы инструментов; ключ и сеть не нужны
-play-console-mcp tools list        # инструменты, которые зарегистрирует serve с настройками по умолчанию
+play-console-mcp tools list        # инструменты, которые зарегистрирует serve с профилем default
 ```
 
 После сохранения ключа:
 
 ```bash
-play-console-mcp auth status --check   # ключ в хранилище и проверочный запрос к API
-play-console-mcp serve --status        # с какими настройками запустится сервер (без сети)
+play-console-mcp auth status           # ключ в хранилище и настройки сервера (без сети)
+play-console-mcp auth status --check   # то же и проверочный запрос к API
 ```
 
 ## Первое подключение
@@ -188,6 +188,6 @@ play-console-mcp serve --status        # с какими настройками 
 ## Удаление
 
 1. Отключите сервер в клиентах: `claude mcp remove --scope user play-console` (или `gplay-<профиль>`), таблица `[mcp_servers.play-console]` в `~/.codex/config.toml` или запись в конфигурации другого клиента.
-2. Удалите ключи и настройки профилей: `play-console-mcp auth logout --profile <профиль> --forget` для каждого профиля.
+2. Удалите ключи, настройки профилей и одобрения прав: `play-console-mcp auth logout --profile <профиль> --forget` для каждого профиля.
 3. Удалите ключи сервисных аккаунтов, которые больше не нужны, в Google Cloud и уберите доступ сервисного аккаунта в Play Console ([Отзыв ключа](service-account.md#отзыв-ключа)).
 4. Удалите бинарник (`brew uninstall filipov-dev/tap/play-console-mcp` или файл из `PATH`) и, если осталась, папку `~/.config/play-console-mcp`.

@@ -37,7 +37,7 @@ use tokio::process::Command;
 
 use self::mask::{Masker, needles_for_key, pump};
 use super::ProfileArg;
-use crate::profiles::{ProfileRepo, load_profile_with};
+use crate::profiles::{ProfileRepo, load_credentials, service_account_key};
 
 /// Путь к файлу ключа для Application Default Credentials (клиентские библиотеки Google,
 /// `gcloud auth application-default`, Terraform).
@@ -120,8 +120,9 @@ pub async fn run(command: KeyCommand) -> anyhow::Result<ExitCode> {
             // Всё, что может не пройти, — до создания файла.
             let names = path_env_names(&args.env)?;
             let repo = ProfileRepo::open_default()?;
-            let profile = load_profile_with(&repo, &KeyringStore, &args.profile.profile)?;
-            let key = profile.service_account_key(&args.profile.profile)?;
+            let name = &args.profile.profile;
+            let credentials = load_credentials(&repo.settings(name)?, &KeyringStore, name)?;
+            let key = service_account_key(&credentials, name)?;
             // Обработчики ставятся до создания файла: сигнал между записью ключа и запуском
             // команды не должен убить процесс, оставив файл на диске.
             let mut signals = ProcessSignals::new()?;

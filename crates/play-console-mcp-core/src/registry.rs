@@ -4,7 +4,7 @@
 //! ([`ServerOptions::composite_tools`]) с учётом [`ServerOptions`]: инструменты выше
 //! `max_access` и вне включённых наборов не регистрируются, поэтому не видны в `tools/list`
 //! и не вызываются. Для незарегистрированных, но известных инструментов
-//! [`ToolRegistry::unavailable_reason`] объясняет, какой флаг их включает.
+//! [`ToolRegistry::unavailable_reason`] объясняет, что их включает.
 //!
 //! Операции с файлами ([`takes_local_file`]) — загрузка медиа (`supportsMediaUpload`:
 //! сборки, APK, изображения, файлы деобфускации, приватные приложения) и скачивание
@@ -367,8 +367,9 @@ impl ToolRegistry {
                 ));
             }
             return Some(format!(
-                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled; ask the user \
-                 to add it to --toolsets (enabled: {}){alternative}",
+                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled (enabled: \
+                 {}); the user can enable it for the server's profile in `play-console-mcp ui` \
+                 (in HTTP mode: in the HTTP config file of the server){alternative}",
                 self.toolsets.join(", "),
             ));
         }
@@ -648,19 +649,17 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Что пользователь делает, чтобы включить уровень `access`: права — настройка профиля
-/// (флаги регистрации их не расширяют), на macOS повышение ещё и одобряется Touch ID.
-/// Фраза продолжает «Ask the user to …». В HTTP-режиме права задаёт оператор флагами
-/// сервера и файлом токенов, поэтому подсказка называет и флаг.
+/// Что пользователь делает, чтобы включить уровень `access`: права — настройка профиля, на
+/// macOS повышение ещё и одобряется Touch ID. Фраза продолжает «Ask the user to …». В
+/// HTTP-режиме права сервера и токенов доступа задаёт его файл настроек.
 pub fn access_hint(access: AccessLevel) -> String {
-    let flag = match access {
-        AccessLevel::Read => return "keep the read-only access".to_owned(),
-        AccessLevel::Write => "--allow-write",
-        AccessLevel::Destructive => "--allow-destructive",
-    };
+    if access == AccessLevel::Read {
+        return "keep the read-only access".to_owned();
+    }
     format!(
-        "allow `{}` access for the server's profile with `play-console-mcp ui` and restart the \
-         MCP client (a server in HTTP mode needs `{flag}` and a token with this access)",
+        "allow `{}` access for the server's profile in `play-console-mcp ui` and restart the \
+         MCP client (in HTTP mode: in the HTTP config file of the server, for the server and \
+         for the access token)",
         access_name(access)
     )
 }
@@ -825,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_reasons_name_the_flag() {
+    fn unavailable_reasons_say_what_enables_the_tool() {
         let read = ToolRegistry::new(&options(AccessLevel::Read, all())).unwrap();
         let reason = read.unavailable_reason("create_edit").unwrap();
         assert!(reason.contains("`write` access"), "{reason}");
@@ -837,7 +836,9 @@ mod tests {
         let listing = ToolRegistry::new(&options(AccessLevel::Read, Some(&["listing"]))).unwrap();
         let reason = listing.unavailable_reason("list_reviews").unwrap();
         assert!(reason.contains("toolset `reviews`"), "{reason}");
-        assert!(reason.contains("--toolsets"), "{reason}");
+        assert!(reason.contains("(enabled: listing)"), "{reason}");
+        assert!(reason.contains("`play-console-mcp ui`"), "{reason}");
+        assert!(reason.contains("HTTP config file"), "{reason}");
     }
 
     #[test]

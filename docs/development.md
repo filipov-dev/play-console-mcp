@@ -6,7 +6,7 @@
 | --- | --- |
 | `crates/play-console-api` | Снимки discovery-документов Google и файл-дополнение (`spec/`), генератор таблицы операций (`build.rs`, `build/`), исполнитель запросов к нескольким сервисам с повторами, выдачей страницами, resumable-загрузкой и скачиванием медиа (`executor`), клиент адресов, которые выдаёт Google (`external`), OAuth сервисного аккаунта (`oauth`), JSON-ключ (`key`), хранилище ключей (`auth`), проверка путей (`path`), вырезание секретов из ошибок (`scrub`). |
 | `crates/play-console-mcp-core` | MCP-инструменты: реестр, уровни доступа, наборы и динамические наборы, `api_search`, `api_request`, `jq`, вырезание секретов, политика локальных файлов, пользовательские инструменты, составные инструменты и помощник edits (`src/composite/`), промпты, инструкции сервера. Не зависит от транспорта. |
-| `crates/play-console-mcp` | Бинарник: CLI (`auth`, `connect`, `key exec`, `serve`, `toolsets`, `tools`, скрытый `jq-worker`), профили, регистрация в клиентах (`src/clients/`), транспорты stdio и HTTP (`src/cli/serve/http_server.rs`). |
+| `crates/play-console-mcp` | Бинарник: CLI (`auth`, `connect`, `key exec`, `serve`, `call`, `ui`, `toolsets`, `tools`, скрытый `jq-worker`), профили, регистрация в клиентах (`src/clients/`), транспорты stdio и HTTP (`src/cli/serve/http_server.rs`). |
 
 ## Сборка и проверки
 
@@ -27,7 +27,7 @@ cargo test
 cargo run -p play-console-mcp -- --help
 cargo run -p play-console-mcp -- serve --help
 cargo run -p play-console-mcp -- toolsets
-cargo run -p play-console-mcp -- tools list --toolsets all --allow-destructive
+cargo run -p play-console-mcp -- tools list
 ```
 
 ## Спецификация и генерация инструментов

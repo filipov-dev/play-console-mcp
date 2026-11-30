@@ -2,17 +2,17 @@
 //!
 //! Сценарий: ключ профиля (сохранённый рабочий ключ используется как есть; иначе — путь к
 //! JSON-ключу или пошаговый мастер [`crate::guide`] со страницами Google Cloud и Play
-//! Console в браузере, проверка, ключ в системное хранилище) → настройки в `profiles.toml`
-//! (права — только если заданы флаги доступа или `--allow-path`; на macOS повышение прав
-//! одобряется Touch ID или паролем) → запись сервера в конфигурацию клиента после
-//! подтверждения, без флагов доступа → в конце, один раз, предложение удалить исходный файл
-//! ключа.
+//! Console в браузере, проверка, ключ в системное хранилище) → профиль в `profiles.toml`
+//! (новый — только чтение и наборы по запросу; настройки существующего не меняются) →
+//! запись сервера в конфигурацию клиента после подтверждения → в конце, один раз,
+//! предложение удалить исходный файл ключа. Права и остальные настройки меняет только
+//! `play-console-mcp ui`, поэтому одобрения `connect` не просит.
 //!
 //! `--silent` — тихий режим: ни вопросов, ни браузера, ни вывода, кроме ошибок; запись в
 //! клиент — как с `--yes` (чужую запись без `--force` не заменяет).
 //!
 //! Ключ не проходит через агента и не попадает ни в аргументы, ни в конфигурацию клиента:
-//! клиент получает только команду `play-console-mcp serve --profile <профиль> ...`.
+//! клиент получает только команду `play-console-mcp serve --profile <профиль>`.
 //!
 //! `--impersonate <email>` вместо ключа настраивает профиль gcloud impersonation (как
 //! `auth login --impersonate`); рабочий профиль gcloud повторный `connect` оставляет как есть.
@@ -23,18 +23,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalStore, Presence};
-use mcp_kit::{AccessLevel, ProfileAccess};
 use play_console_api::ServiceAccountKey;
 use play_console_api::auth::{AuthError, KeyStore, KeyringStore};
-use play_console_api::spec::{find_toolset, toolsets};
 
 use super::ProfileArg;
 use crate::browser::{BrowserDecision, BrowserEnv, decide};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
-    ClientKind, EXE_STEM, RegisterOptions, Registration, Scope, ServeFlags, ServerSpec, codex,
-    default_server_name,
+    ClientKind, RegisterOptions, Registration, Scope, ServerSpec, codex, default_server_name,
 };
 use crate::credentials::Credentials;
 use crate::guide::{GuideOptions, PLAY_CONSOLE_USERS_URL, SERVICE_ACCOUNTS_URL};
@@ -54,8 +50,8 @@ service account, JSON key, Play Console invitation), opening each page in the br
 finds the downloaded key. The key is checked by \
 getting an access token and calling GET /v1beta1/apps:search of the Play Developer Reporting \
 API, and is stored only in the keychain. If the profile already has a working key (for \
-example, after `auth login`), it is reused: re-running connect only changes the settings and \
-the client registration. Pass --key-file to replace the stored key.
+example, after `auth login`), it is reused: re-running connect only updates the client \
+registration. Pass --key-file to replace the stored key.
 
 Without a key file: --impersonate <SERVICE_ACCOUNT_EMAIL> sets up gcloud impersonation \
 instead (you are signed in to gcloud and have the Service Account Token Creator role on the \
@@ -63,25 +59,20 @@ service account); no key is created or stored, the profile keeps only the servic
 address and the gcloud path. A profile signed in with your own Google account (`auth login \
 --oauth-client`) is reused as well when its sign-in works.
 
-The client config gets only the command `play-console-mcp serve --profile <profile> ...` \
-without access flags; never the key or tokens. The access is a setting of the profile: \
---allow-write, --allow-destructive and --allow-path change it (without them the profile keeps \
-its access, read-only for a new profile), and `play-console-mcp ui` changes it later. On \
-macOS, raising the access asks for Touch ID or the macOS password; access that is not approved \
-does not take effect.
-
-By default the server is registered with --dynamic-toolsets: the agent starts with the search, \
-request and toolset tools and enables the toolsets it needs, which keeps the tool list of the \
-client short. --no-dynamic-toolsets lists every enabled tool at start instead. Either way the \
-access of the profile limits what the enabled toolsets register.
+The client config gets only the command `play-console-mcp serve --profile <profile>`; never \
+the key, tokens or settings. The settings are in the profile: the access, the extra \
+directories, toolsets, custom tools and limits are changed only with `play-console-mcp ui`. A \
+new profile is read-only, and the agent enables the toolsets it needs on demand. connect does \
+not change the settings of an existing profile.
 
 One profile is one service account. The server name in the client is play-console for the \
 default profile and gplay-<profile> for others; it may not be longer than 17 characters, so \
 that tool names mcp__<server>__<tool> stay within the 64-character limit of clients.
 
-Re-running connect with the same settings changes nothing. An entry with the same name that \
-runs another server or another profile is replaced only after an explicit answer or with \
---force. --dry-run shows what would change and changes nothing.
+If the client already runs this command, re-running connect changes nothing there. An entry of \
+the same profile with other arguments (for example, flags of earlier versions) is replaced; in \
+Codex only its `command` and `args` change, and the rest is kept. An entry with the same name that runs another server or another profile is replaced only after an \
+explicit answer or with --force. --dry-run shows what would change and changes nothing.
 
 Links open in the default browser; over SSH, without a graphical session or with --no-browser \
 they are only printed.
@@ -119,28 +110,6 @@ pub struct ConnectArgs {
     /// Path to gcloud for --impersonate [default: gcloud found in PATH].
     #[arg(long, value_name = "PATH", requires = "impersonate")]
     pub gcloud: Option<PathBuf>,
-    /// Set the access of the profile to write: tools that create or modify data in Play
-    /// Console.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Set the access of the profile to destructive: also tools with irreversible or
-    /// user-visible effects: deletions, committing edits, releases, prices and products,
-    /// refunds (implies --allow-write).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable (passed to `serve --toolsets`). Default: the
-    /// default set of `serve`.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Register the server without --dynamic-toolsets: all enabled tools are listed at
-    /// start instead of being loaded by the agent on demand.
-    #[arg(long)]
-    pub no_dynamic_toolsets: bool,
-    /// Set the extra directories of the profile: a directory the server may read files from
-    /// and write files to, besides the working and temporary directories (saved in the
-    /// profile as an absolute path and replacing its list; repeat for several directories).
-    #[arg(long = "allow-path", value_name = "DIR")]
-    pub allow_paths: Vec<PathBuf>,
     /// Do not ask for confirmation before changing the client config.
     ///
     /// An entry with the same name that runs another server or another profile is never
@@ -190,10 +159,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
     } else {
         &mut terminal
     };
-    let approvals = approval::platform_store(EXE_STEM);
-    let presence = approval::platform_presence();
     let mut env = ConnectEnv {
-        approval: approvals.as_deref().zip(presence.as_deref()),
         store: &KeyringStore,
         repo: &ProfileRepo::open_default()?,
         verifier: verifier.as_ref(),
@@ -209,8 +175,6 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
 
 /// Зависимости `connect`; в тестах подменяются хранилищем в памяти и временными каталогами.
 pub struct ConnectEnv<'a, V> {
-    /// Одобрение прав (macOS); `None` — платформа без одобрения.
-    pub approval: Option<(&'a dyn ApprovalStore, &'a dyn Presence)>,
     pub store: &'a dyn KeyStore,
     pub repo: &'a ProfileRepo,
     /// Проверка ключа; `None` — `--no-verify`.
@@ -225,71 +189,6 @@ pub struct ConnectEnv<'a, V> {
     pub downloads: Option<PathBuf>,
 }
 
-/// Наборы инструментов из флага: без пустых и повторов, только известные.
-fn normalize_toolsets(values: &[String]) -> anyhow::Result<Vec<String>> {
-    let mut result: Vec<String> = Vec::new();
-    for value in values {
-        let slug = value.trim();
-        if slug.is_empty() || result.iter().any(|known| known == slug) {
-            continue;
-        }
-        let valid_chars = slug
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'));
-        if !valid_chars {
-            bail!("invalid toolset `{slug}`: use lowercase letters, digits, `_` and `-`");
-        }
-        if find_toolset(slug).is_none() {
-            let known: Vec<&str> = toolsets().iter().map(|toolset| toolset.slug).collect();
-            bail!("unknown toolset `{slug}`; available: {}", known.join(", "));
-        }
-        result.push(slug.to_owned());
-    }
-    Ok(result)
-}
-
-/// Каталоги `--allow-path`: абсолютные (сервер запускается из другого каталога),
-/// существующие, без повторов. При сохранении в профиль mcp-kit разрешает в них
-/// символические ссылки.
-fn normalize_allow_paths(values: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
-    let mut result: Vec<PathBuf> = Vec::new();
-    for value in values {
-        let absolute = std::path::absolute(value)
-            .with_context(|| format!("cannot resolve --allow-path `{}`", value.display()))?;
-        if !absolute.is_dir() {
-            bail!(
-                "--allow-path `{}` is not an existing directory",
-                absolute.display()
-            );
-        }
-        if !result.contains(&absolute) {
-            result.push(absolute);
-        }
-    }
-    Ok(result)
-}
-
-/// Права, которые просят флаги `connect`: `None` — флагов нет, права профиля не меняются.
-/// Без флага уровня остаётся уровень профиля, без `--allow-path` — его каталоги.
-fn requested_access(
-    args: &ConnectArgs,
-    allow_path: &[PathBuf],
-    current: &ProfileAccess,
-) -> Option<ProfileAccess> {
-    let level = AccessLevel::requested_by_flags(args.allow_write, args.allow_destructive);
-    if level.is_none() && allow_path.is_empty() {
-        return None;
-    }
-    Some(ProfileAccess::new(
-        level.unwrap_or(current.level),
-        if allow_path.is_empty() {
-            current.allow_path.clone()
-        } else {
-            allow_path.to_vec()
-        },
-    ))
-}
-
 pub async fn connect<V: KeyVerifier>(
     env: &mut ConnectEnv<'_, V>,
     args: &ConnectArgs,
@@ -299,18 +198,14 @@ pub async fn connect<V: KeyVerifier>(
     validate_profile_name(profile)?;
 
     // Всё, что можно проверить без вопросов, — до первого вопроса пользователю.
-    let flags = ServeFlags {
-        toolsets: normalize_toolsets(&args.toolsets)?,
-        dynamic_toolsets: !args.no_dynamic_toolsets,
-    };
-    let allow_path = normalize_allow_paths(&args.allow_paths)?;
     let name = args
         .name
         .clone()
         .unwrap_or_else(|| default_server_name(profile));
-    let spec = ServerSpec::new(&name, &env.exe, profile, &flags)?;
-    let approval = env.approval;
-    let mut settings = env.repo.get(profile)?.unwrap_or_default();
+    let spec = ServerSpec::new(&name, &env.exe, profile)?;
+    let existing = env.repo.get(profile)?;
+    let new_profile = existing.is_none();
+    let mut settings = existing.unwrap_or_else(ProfileSettings::new_profile);
     match client {
         ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
         ClientKind::Codex => codex::ensure_scope(args.scope)?,
@@ -318,18 +213,13 @@ pub async fn connect<V: KeyVerifier>(
 
     let new_key_file = if args.dry_run {
         dry_run_key(env, args, profile, &settings).await?;
-        let current = settings.access();
-        let access = match requested_access(args, &allow_path, &current) {
-            Some(access) => format!("would get access `{}`", access.summary()),
-            None => format!("would keep access `{}`", current.summary()),
-        };
         env.ui.say(&format!(
-            "Profile `{profile}` in {} {access}, toolsets: {}.",
+            "Profile `{profile}` in {} {}.",
             env.repo.path().display(),
-            if flags.toolsets.is_empty() {
-                "the default set".to_owned()
+            if new_profile {
+                "would be created: read-only, with toolsets on demand"
             } else {
-                flags.toolsets.join(", ")
+                "would keep its settings"
             }
         ));
         None
@@ -337,11 +227,6 @@ pub async fn connect<V: KeyVerifier>(
         let new_key_file = profile_key(env, args, profile, &mut settings).await?;
         let gcloud = settings.kind == ProfileKind::Gcloud;
         settings.client = Some(client.name().to_owned());
-        if let Some(access) = requested_access(args, &allow_path, &settings.access()) {
-            change_access(env.ui, approval, profile, &mut settings, &access);
-        }
-        settings.toolsets = flags.toolsets.clone();
-        settings.dynamic_toolsets = flags.dynamic_toolsets;
         env.repo.upsert(profile, settings)?;
         env.ui.say(&format!(
             "Profile `{profile}` saved to {}.",
@@ -377,6 +262,10 @@ pub async fn connect<V: KeyVerifier>(
         )),
         Registration::UpToDate | Registration::DryRun => {}
     }
+    env.ui.say(&format!(
+        "The access (read-only for a new profile), directories, toolsets and the other settings \
+         of profile `{profile}` are changed with `play-console-mcp ui`."
+    ));
     if args.dry_run {
         env.ui.say(
             "Dry run: nothing was changed (keychain, profiles and client config). Re-run \
@@ -389,34 +278,6 @@ pub async fn connect<V: KeyVerifier>(
         offer_to_delete_key_file(env.ui, &file);
     }
     Ok(())
-}
-
-/// Меняет права профиля. На macOS повышение сначала одобряется владельцем; отказ не
-/// останавливает `connect`: профиль сохраняет прежние права.
-fn change_access(
-    ui: &mut dyn Ui,
-    approval: Option<(&dyn ApprovalStore, &dyn Presence)>,
-    profile: &str,
-    settings: &mut ProfileSettings,
-    access: &ProfileAccess,
-) {
-    let before = settings.access();
-    let what = format!("{EXE_STEM} profile \"{profile}\"");
-    match approval::save_access_with(approval, profile, &what, access, |access| {
-        settings.set_access(access);
-        Ok(())
-    }) {
-        Ok(saved) if saved.prompted => ui.say(&format!(
-            "Access `{}` approved on this Mac.",
-            saved.access.summary()
-        )),
-        Ok(_) => {}
-        Err(err) => ui.say(&format!(
-            "The access was not changed: {err}. The profile keeps `{}` access; change it later \
-             with `play-console-mcp ui` (profile `{profile}`).",
-            before.summary()
-        )),
-    }
 }
 
 /// Сохранённый ключ профиля: `None`, если его нет или значение испорчено.
@@ -662,7 +523,8 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use mcp_kit::approval::testing::{FakePresence, MemoryStore as MemoryApprovals};
+    use mcp_kit::settings::{Limits, ProfileConfig};
+    use mcp_kit::{AccessLevel, ProfileAccess};
     use play_console_api::auth::MemoryStore;
     use serde_json::Value;
 
@@ -691,8 +553,6 @@ mod tests {
         ui: ScriptedUi,
         codex_home: PathBuf,
         browser: BrowserDecision,
-        /// Одобрение прав, как на macOS; `None` — как на Linux и Windows.
-        approval: Option<(MemoryApprovals, FakePresence)>,
     }
 
     impl Fixture {
@@ -709,7 +569,6 @@ mod tests {
                 ui: ScriptedUi::default(),
                 codex_home: dir.path().join("codex"),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
-                approval: None,
                 dir,
             }
         }
@@ -741,12 +600,7 @@ mod tests {
         }
 
         async fn connect(&mut self, args: &ConnectArgs) -> anyhow::Result<()> {
-            let approval = self
-                .approval
-                .as_ref()
-                .map(|(store, presence)| (store as &dyn ApprovalStore, presence as &dyn Presence));
             let mut env = ConnectEnv {
-                approval,
                 store: &self.store,
                 repo: &self.repo,
                 verifier: (!self.no_verify).then_some(&self.verifier),
@@ -780,11 +634,6 @@ mod tests {
             key_file: None,
             impersonate: None,
             gcloud: None,
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
-            no_dynamic_toolsets: false,
-            allow_paths: Vec::new(),
             yes: false,
             force: false,
             dry_run: false,
@@ -860,14 +709,8 @@ mod tests {
         answers.extend(["y".to_owned(), "n".to_owned()]);
         let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
         fx.answers(&answers);
-        let builds = fx.dir.path().join("builds");
-        fs::create_dir(&builds).unwrap();
-        let mut args = args(ClientKind::Codex);
-        args.allow_write = true;
-        args.toolsets = vec!["apps".into(), " ".into(), "apps".into(), "releases".into()];
-        args.allow_paths = vec![builds.clone(), builds.clone()];
 
-        fx.connect(&args).await.unwrap();
+        fx.connect(&args(ClientKind::Codex)).await.unwrap();
 
         assert_eq!(
             fx.ui.opened,
@@ -887,31 +730,21 @@ mod tests {
         let settings = fx.settings(DEFAULT_PROFILE);
         assert_eq!(settings.project_id.as_deref(), Some(PROJECT));
         assert_eq!(settings.client.as_deref(), Some("codex"));
-        assert!(settings.allow_write);
-        assert!(!settings.allow_destructive);
-        // Каталог — в профиле, один раз, после разрешения ссылок.
-        assert_eq!(settings.allow_path, [builds.canonicalize().unwrap()]);
-        assert_eq!(settings.toolsets, ["apps", "releases"]);
-        assert!(settings.dynamic_toolsets);
+        // Новый профиль: только чтение, наборы по запросу.
+        assert_eq!(
+            settings.config(),
+            ProfileConfig {
+                dynamic_toolsets: true,
+                ..ProfileConfig::default()
+            }
+        );
 
         let config = fx.codex_config().unwrap();
         assert!(config.contains("[mcp_servers.play-console]"), "{config}");
-        // Права профиля в регистрацию не попадают.
         assert!(
-            has_args(
-                &config,
-                &[
-                    "serve",
-                    "--profile",
-                    "default",
-                    "--toolsets",
-                    "apps,releases",
-                    "--dynamic-toolsets"
-                ]
-            ),
+            has_args(&config, &["serve", "--profile", "default"]),
             "{config}"
         );
-        assert!(!config.contains("--allow"), "{config}");
         assert_eq!(fx.ui.questions.len(), 10, "{:?}", fx.ui.questions);
         assert!(fx.ui.questions[8].contains("Write the Codex config"));
         assert!(fx.ui.questions[9].contains("Delete the key file"));
@@ -920,6 +753,7 @@ mod tests {
         assert!(output.contains("Invite new users"), "{output}");
         assert!(output.contains(ANDROID_PUBLISHER_API_URL), "{output}");
         assert!(output.contains("Key is valid"), "{output}");
+        assert!(output.contains("`play-console-mcp ui`"), "{output}");
         // Ключ не выводится и не попадает ни в конфиг клиента, ни в профили.
         let secret = secret_line(&text);
         assert!(!output.contains(&secret));
@@ -936,8 +770,7 @@ mod tests {
         let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
         let before = fx.store.get(DEFAULT_PROFILE).unwrap();
         fx.answers(&["y"]);
-        let mut args = args(ClientKind::Codex);
-        args.allow_destructive = true;
+        let args = args(ClientKind::Codex);
         fx.connect(&args).await.unwrap();
 
         // Ни пути к ключу, ни удаления файла: только запись конфига.
@@ -948,15 +781,10 @@ mod tests {
         assert!(text.contains("The stored key works"), "{text}");
         assert_eq!(fx.store.get(DEFAULT_PROFILE).unwrap(), before);
         let settings = fx.settings(DEFAULT_PROFILE);
-        assert!(settings.allow_write);
-        assert!(settings.allow_destructive);
-        // Несвязанные настройки профиля сохраняются.
+        // Настройки профиля сохраняются.
         assert_eq!(settings.packages, ["com.example.app"]);
         let config = fx.codex_config().unwrap();
-        assert!(has_args(
-            &config,
-            &["serve", "--profile", "default", "--dynamic-toolsets"]
-        ));
+        assert!(has_args(&config, &["serve", "--profile", "default"]));
 
         // Ещё раз без терминала и без --yes: без вопросов, конфиг не меняется.
         fx.ui = ScriptedUi::default();
@@ -1029,10 +857,7 @@ mod tests {
         let config = fx.codex_config().unwrap();
         assert!(config.contains("[mcp_servers.gplay-work]"), "{config}");
         assert!(
-            has_args(
-                &config,
-                &["serve", "--profile", "work", "--dynamic-toolsets"]
-            ),
+            has_args(&config, &["serve", "--profile", "work"]),
             "{config}"
         );
     }
@@ -1065,10 +890,7 @@ mod tests {
         assert!(!fx.store.contains("work").unwrap());
         let config = fx.codex_config().unwrap();
         assert!(
-            has_args(
-                &config,
-                &["serve", "--profile", "work", "--dynamic-toolsets"]
-            ),
+            has_args(&config, &["serve", "--profile", "work"]),
             "{config}"
         );
 
@@ -1091,25 +913,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_dynamic_toolsets_lists_every_tool_at_start() {
+    async fn settings_of_an_existing_profile_are_kept() {
         let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
-        let mut args = args(ClientKind::Codex);
-        args.no_dynamic_toolsets = true;
-        args.yes = true;
-        fx.connect(&args).await.unwrap();
-        assert!(!fx.settings(DEFAULT_PROFILE).dynamic_toolsets);
-        let config = fx.codex_config().unwrap();
-        assert!(
-            has_args(&config, &["serve", "--profile", "default"]),
-            "{config}"
-        );
+        let config = ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Destructive, vec![fx.dir.path().into()]),
+            toolsets: vec!["vitals".into()],
+            dynamic_toolsets: false,
+            tools_file: vec![fx.dir.path().join("my-tools.toml")],
+            limits: Limits {
+                timeout: Some(15),
+                max_response_bytes: Some(4096),
+                log_level: Some("info".into()),
+            },
+        };
+        let mut settings = fx.settings(DEFAULT_PROFILE);
+        settings.set_config(&config);
+        fx.repo.upsert(DEFAULT_PROFILE, settings).unwrap();
 
-        // Повторный запуск по умолчанию включает динамические наборы снова.
-        args.no_dynamic_toolsets = false;
-        fx.connect(&args).await.unwrap();
-        assert!(fx.settings(DEFAULT_PROFILE).dynamic_toolsets);
-        let config = fx.codex_config().unwrap();
-        assert!(config.contains("--dynamic-toolsets"), "{config}");
+        // Сохранённый ключ, новый ключ и другой способ входа: меняется только вход.
+        let (key_file, _) = fx.key_file("service-account.json", PROJECT);
+        let gcloud = fx.dir.path().join("gcloud");
+        fs::write(&gcloud, "").unwrap();
+        let mut args = args(ClientKind::Codex);
+        args.yes = true;
+        let new_key = with_key_file(args.clone(), &key_file);
+        let impersonate = ConnectArgs {
+            impersonate: Some(crate::testing::service_account(PROJECT)),
+            gcloud: Some(gcloud),
+            ..args.clone()
+        };
+        for (args, kind) in [
+            (args, ProfileKind::ServiceAccount),
+            (new_key, ProfileKind::ServiceAccount),
+            (impersonate, ProfileKind::Gcloud),
+        ] {
+            fx.connect(&args).await.unwrap();
+            let saved = fx.settings(DEFAULT_PROFILE);
+            assert_eq!(saved.kind, kind);
+            assert_eq!(saved.config(), config);
+            assert_eq!(saved.packages, ["com.example.app"]);
+        }
+        assert!(fx.ui.questions.is_empty(), "{:?}", fx.ui.questions);
+        assert!(has_args(
+            &fx.codex_config().unwrap(),
+            &["serve", "--profile", "default"]
+        ));
     }
 
     #[tokio::test]
@@ -1154,82 +1002,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_flags_change_the_profile_not_the_registration() {
-        let cases = [(false, false), (true, false), (false, true), (true, true)];
-        for (write, destructive) in cases {
-            let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
-            let mut args = args(ClientKind::Codex);
-            args.allow_write = write;
-            args.allow_destructive = destructive;
-            args.yes = true;
-            fx.connect(&args).await.unwrap();
-
-            let settings = fx.settings(DEFAULT_PROFILE);
-            assert_eq!(settings.allow_write, write || destructive);
-            assert_eq!(settings.allow_destructive, destructive);
-
-            let config = fx.codex_config().unwrap();
-            assert!(
-                has_args(
-                    &config,
-                    &["serve", "--profile", "default", "--dynamic-toolsets"]
-                ),
-                "{config}"
-            );
-        }
-
-        // Без флагов права профиля не меняются, --allow-path заменяет только каталоги.
-        let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
-        let mut settings = fx.settings(DEFAULT_PROFILE);
-        settings.allow_write = true;
-        fx.repo.upsert(DEFAULT_PROFILE, settings).unwrap();
+    async fn own_entry_with_old_flags_is_replaced_without_force() {
+        let old = [
+            "serve",
+            "--profile",
+            "default",
+            "--allow-write",
+            "--allow-path",
+            "/srv",
+            "--dynamic-toolsets",
+        ];
         let mut args = args(ClientKind::Codex);
         args.yes = true;
-        fx.connect(&args).await.unwrap();
-        assert!(fx.settings(DEFAULT_PROFILE).allow_write);
-        let files = fx.dir.path().join("files");
-        fs::create_dir(&files).unwrap();
-        args.allow_paths = vec![files.clone()];
-        fx.connect(&args).await.unwrap();
-        let settings = fx.settings(DEFAULT_PROFILE);
-        assert!(settings.allow_write && !settings.allow_destructive);
-        assert_eq!(settings.allow_path, [files.canonicalize().unwrap()]);
-    }
 
-    #[tokio::test]
-    async fn raising_access_needs_approval_on_macos() {
         let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(false)));
-        let mut args = args(ClientKind::Codex);
-        args.allow_destructive = true;
-        args.yes = true;
+        fs::create_dir_all(&fx.codex_home).unwrap();
+        fs::write(
+            codex::config_path(&fx.codex_home),
+            format!(
+                "[mcp_servers.play-console]\ncommand = {TEST_EXE:?}\nargs = {old:?}\n\
+                 tool_timeout_sec = 30  # keep\nenv = {{ RUST_LOG = \"info\" }}\n"
+            ),
+        )
+        .unwrap();
         fx.connect(&args).await.unwrap();
-        // Отказ: права прежние, но профиль и регистрация сохранены.
-        let settings = fx.settings(DEFAULT_PROFILE);
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        let text = fx.ui.text();
-        assert!(text.contains("The access was not changed"), "{text}");
+        let config = fx.codex_config().unwrap();
+        assert_eq!(codex_servers(&config).len(), 1);
         assert!(
-            text.contains("`play-console-mcp ui` (profile `default`)"),
-            "{text}"
+            config.contains("tool_timeout_sec = 30  # keep\nenv = { RUST_LOG = \"info\" }"),
+            "{config}"
         );
-        assert!(fx.codex_config().is_some());
+        assert!(
+            has_args(&config, &["serve", "--profile", "default"]),
+            "{config}"
+        );
 
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(true)));
-        fx.ui = ScriptedUi::default();
+        let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
+        fx.runner.results = [
+            claude::CommandOutput {
+                success: true,
+                ..Default::default()
+            },
+            exists(),
+            get_output(TEST_EXE, &old),
+        ]
+        .into();
+        args.client = ClientKind::ClaudeCode;
         fx.connect(&args).await.unwrap();
-        let settings = fx.settings(DEFAULT_PROFILE);
-        assert!(settings.allow_destructive);
-        let (approvals, presence) = fx.approval.as_ref().unwrap();
-        assert_eq!(presence.asked.get(), 1);
         assert_eq!(
-            approvals.load(DEFAULT_PROFILE).unwrap().unwrap().level,
-            AccessLevel::Destructive
+            fx.runner.calls[3],
+            claude::remove_args(Scope::User, "play-console")
         );
-        assert!(
-            fx.ui.text().contains("approved on this Mac"),
-            "{}",
-            fx.ui.text()
+        assert_eq!(
+            fx.runner.calls[4].last().map(String::as_str),
+            Some("default")
         );
     }
 
@@ -1288,7 +1114,6 @@ mod tests {
                 codex_home: fx.codex_home.clone(),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
                 downloads: None,
-                approval: None,
             };
             connect(&mut env, &silent).await.unwrap_err().to_string()
         };
@@ -1310,7 +1135,6 @@ mod tests {
             codex_home: fx.codex_home.clone(),
             browser: BrowserDecision::Skip(SkipReason::Flag),
             downloads: None,
-            approval: None,
         };
         connect(&mut env, &silent).await.unwrap();
         assert!(
@@ -1397,14 +1221,16 @@ mod tests {
         let mut fx = Fixture::new();
         let mut args = args(ClientKind::Codex);
         args.dry_run = true;
-        args.allow_write = true;
         fx.connect(&args).await.unwrap();
         let text = fx.ui.text();
         assert!(
             text.contains("connect would ask for the JSON key file"),
             "{text}"
         );
-        assert!(text.contains("would get access `write`"), "{text}");
+        assert!(
+            text.contains("would be created: read-only, with toolsets on demand"),
+            "{text}"
+        );
         assert!(text.contains("[mcp_servers.play-console]"), "{text}");
         assert!(text.contains("Dry run: nothing was changed"), "{text}");
         assert!(fx.ui.questions.is_empty());
@@ -1452,6 +1278,11 @@ mod tests {
             fx.ui.text()
         );
         assert!(fx.ui.text().contains("--force"), "{}", fx.ui.text());
+        assert!(
+            fx.ui.text().contains("would keep its settings"),
+            "{}",
+            fx.ui.text()
+        );
         assert_eq!(fx.settings(DEFAULT_PROFILE), settings);
     }
 
@@ -1475,12 +1306,7 @@ mod tests {
                         name: "gplay-team".into(),
                         profile: "work".into(),
                         command: TEST_EXE.into(),
-                        args: vec![
-                            "serve".into(),
-                            "--profile".into(),
-                            "work".into(),
-                            "--dynamic-toolsets".into()
-                        ],
+                        args: vec!["serve".into(), "--profile".into(), "work".into(),],
                     }
                 )
             ]
@@ -1498,10 +1324,7 @@ mod tests {
                 ..Default::default()
             },
             exists(),
-            get_output(
-                TEST_EXE,
-                &["serve", "--profile", "default", "--dynamic-toolsets"],
-            ),
+            get_output(TEST_EXE, &["serve", "--profile", "default"]),
         ]
         .into();
         let mut args = args(ClientKind::ClaudeCode);
@@ -1526,17 +1349,8 @@ mod tests {
         assert!(fx.ui.questions.is_empty());
     }
 
-    #[test]
-    fn relative_allow_path_becomes_absolute() {
-        let paths = normalize_allow_paths(&[PathBuf::from(".")]).unwrap();
-        assert_eq!(paths.len(), 1);
-        assert!(Path::new(&paths[0]).is_absolute(), "{paths:?}");
-    }
-
     #[tokio::test]
     async fn invalid_input_fails_before_questions() {
-        let fx = Fixture::new();
-        let missing_dir = fx.dir.path().join("missing");
         let mut cases = Vec::new();
         let mut codex_project = args(ClientKind::Codex);
         codex_project.scope = Scope::Project;
@@ -1544,12 +1358,6 @@ mod tests {
         let mut codex_local = args(ClientKind::Codex);
         codex_local.scope = Scope::Local;
         cases.push((codex_local, "--scope user"));
-        let mut toolset = args(ClientKind::Codex);
-        toolset.toolsets = vec!["Bad Set".into()];
-        cases.push((toolset, "invalid toolset"));
-        let mut unknown = args(ClientKind::Codex);
-        unknown.toolsets = vec!["nope".into()];
-        cases.push((unknown, "unknown toolset `nope`; available: apps"));
         let mut profile = args(ClientKind::Codex);
         profile.profile.profile = "--evil".into();
         cases.push((profile, "invalid profile name"));
@@ -1562,10 +1370,6 @@ mod tests {
         let mut long_profile = args(ClientKind::ClaudeCode);
         long_profile.profile.profile = "production-account".into();
         cases.push((long_profile, "gplay-production-account` is longer than 17"));
-        let mut allow_path = args(ClientKind::Codex);
-        allow_path.allow_paths = vec![missing_dir];
-        cases.push((allow_path, "is not an existing directory"));
-
         for (args, expected) in cases {
             let mut fx = Fixture::new();
             fx.answers(&[]);

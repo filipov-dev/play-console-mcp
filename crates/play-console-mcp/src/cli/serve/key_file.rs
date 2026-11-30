@@ -1,4 +1,4 @@
-//! Ключ сервисного аккаунта из файла секрета (`serve --http --key-file`).
+//! Ключ сервисного аккаунта из файла секрета (поле `key_file` файла настроек HTTP-режима).
 //!
 //! Единственное исключение из правила «ключ только в системном хранилище»: в контейнере
 //! (Docker, Kubernetes) системного хранилища нет, и ключ приходит файлом секрета
@@ -74,7 +74,7 @@ fn check_permissions(path: &Path, metadata: &std::fs::Metadata) -> anyhow::Resul
 #[cfg(not(unix))]
 fn check_permissions(path: &Path, _metadata: &std::fs::Metadata) -> anyhow::Result<()> {
     bail!(
-        "--key-file {} is supported only on Unix (Docker and Kubernetes secrets); store the key \
+        "`key_file` {} is supported only on Unix (Docker and Kubernetes secrets); store the key \
          in the system keychain with `play-console-mcp auth login` instead",
         path.display()
     )

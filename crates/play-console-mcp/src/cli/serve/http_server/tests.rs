@@ -2,19 +2,22 @@
 //! подменены `wiremock`, запросы MCP отправляются вручную через `reqwest`. Ключ сервисного
 //! аккаунта сгенерирован в тесте и читается из файла с правами 0600, как секрет Docker.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use mcp_kit::approval::testing::MemoryStore as Approvals;
+use mcp_kit::{AccessLevel as Level, ProfileAccess};
 use play_console_api::auth::MemoryStore;
 use play_console_api::executor::{FIREBASE_APP_DISTRIBUTION, ServiceHosts};
 use play_console_api::oauth::{SCOPES, StaticToken};
 use play_console_api::{CachedTokens, ServiceAccountFetcher};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use super::super::access_tokens::hash_hex;
 use super::*;
-use crate::testing::{generated_key, generated_key_json};
+use crate::profiles::ProfileKind;
+use crate::testing::{generated_key, generated_key_json, user_credential};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Токен Google, который выпускает подменённый `/token` по ключу сервера.
@@ -29,77 +32,61 @@ fn access_token(name: &str) -> String {
     format!("{name}-{}", "0123456789abcdef".repeat(3))
 }
 
-fn tokens_file(dir: &Path) -> PathBuf {
-    let text = format!(
-        r#"
-        [[tokens]]
-        name = "reader"
-        sha256 = "{reader}"
-
-        [[tokens]]
-        name = "writer"
-        sha256 = "{writer}"
-        access = "write"
-        toolsets = ["apps", "releases"]
-
-        [[tokens]]
-        name = "own-google"
-        sha256 = "{own}"
-        google_token = "client"
-        "#,
-        reader = hash_hex(&access_token("reader")),
-        writer = hash_hex(&access_token("writer")),
-        own = hash_hex(&access_token("own-google")),
-    );
-    let path = dir.join("tokens.toml");
-    std::fs::write(&path, text).unwrap();
-    path
+fn hash_hex(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-fn key_file(dir: &Path) -> PathBuf {
+/// Запись `[[tokens]]` с дополнительными полями `extra`.
+fn token(name: &str, extra: &str) -> String {
+    format!(
+        "\n[[tokens]]\nname = \"{name}\"\nsha256 = \"{}\"\n{extra}\n",
+        hash_hex(&access_token(name))
+    )
+}
+
+/// Токены тестового сервера.
+fn tokens() -> String {
+    [
+        token("reader", ""),
+        token(
+            "writer",
+            "access = \"write\"\ntoolsets = [\"apps\", \"releases\"]",
+        ),
+        token("own-google", "google_token = \"client\""),
+    ]
+    .concat()
+}
+
+/// Файл ключа с правами 0600 и поле `key_file` с его путём.
+fn key_file(dir: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("service-account.json");
     std::fs::write(&path, generated_key_json("test-project")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    path
+    format!("key_file = {path:?}\n")
 }
 
-#[derive(Debug, clap::Parser)]
-struct Wrapper {
-    #[command(flatten)]
-    serve: ServeArgs,
+fn parse(text: &str) -> HttpFile {
+    HttpFile::parse(text, &HTTP_SPEC).unwrap()
 }
 
-fn try_parse(args: &[&str]) -> Result<ServeArgs, clap::Error> {
-    use clap::Parser;
-    let mut argv = vec!["serve"];
-    argv.extend_from_slice(args);
-    Wrapper::try_parse_from(argv).map(|w| w.serve)
+/// Настройки без профилей и системного хранилища, как в контейнере.
+fn load(text: &str) -> anyhow::Result<HttpSetup> {
+    HttpSetup::load(parse(text), &MemoryStore::new(), None, None)
 }
 
-fn load(args: &[&str]) -> anyhow::Result<HttpSetup> {
-    HttpSetup::load(&try_parse(args).unwrap(), &MemoryStore::new(), None)
-}
-
-/// Средства теста: временный каталог, файлы ключа и токенов.
-struct Fixture {
-    dir: tempfile::TempDir,
-    tokens: String,
-    key: String,
-}
-
-fn fixture() -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
-    let tokens = tokens_file(dir.path()).to_str().unwrap().to_owned();
-    let key = key_file(dir.path()).to_str().unwrap().to_owned();
-    Fixture { dir, tokens, key }
+/// Текст ошибки запуска с такими настройками.
+fn load_error(text: &str) -> String {
+    format!("{:#}", load(text).err().unwrap())
 }
 
 struct TestServer {
     base: String,
     http: reqwest::Client,
     cancel: CancellationToken,
-    _fixture: Fixture,
 }
 
 impl Drop for TestServer {
@@ -108,19 +95,12 @@ impl Drop for TestServer {
     }
 }
 
-/// Сервер из флагов `serve --http ...` с Google API и выпуском токенов на `api`.
-async fn start(api: &MockServer, extra: &[&str]) -> TestServer {
-    let fixture = fixture();
-    let mut args = vec![
-        "--http",
-        "--access-tokens",
-        fixture.tokens.as_str(),
-        "--key-file",
-        fixture.key.as_str(),
-        "--allow-write",
-    ];
-    args.extend_from_slice(extra);
-    let mut setup = load(&args).unwrap();
+/// Сервер с доступом `write`, ключом из файла, токенами [`tokens`] и полями `extra`. Google
+/// API и выпуск токенов — на `api`.
+async fn start(api: &MockServer, extra: &str) -> TestServer {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_file(dir.path());
+    let mut setup = load(&format!("access = \"write\"\n{key}{extra}\n{}", tokens())).unwrap();
     setup.base.config.services = ServiceHosts::all_at(&api.uri()).unwrap();
     setup.base.config.retry.max_retries = 0;
     let fetcher = ServiceAccountFetcher::new(generated_key("test-project"), SCOPES)
@@ -154,7 +134,6 @@ async fn start(api: &MockServer, extra: &[&str]) -> TestServer {
         base: format!("http://{addr}"),
         http: reqwest::Client::new(),
         cancel,
-        _fixture: fixture,
     }
 }
 
@@ -271,7 +250,7 @@ async fn mount_google(api: &MockServer, token: &str, token_requests: u64) {
 #[tokio::test]
 async fn health_needs_no_token() {
     let api = MockServer::start().await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
     let response = server
         .http
         .get(format!("{}{HEALTH_PATH}", server.base))
@@ -288,7 +267,7 @@ async fn health_needs_no_token() {
 #[tokio::test]
 async fn missing_malformed_or_foreign_token_is_401() {
     let api = MockServer::start().await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
 
     let response = server.post(&initialize()).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 401);
@@ -353,11 +332,11 @@ async fn missing_malformed_or_foreign_token_is_401() {
 #[tokio::test]
 async fn foreign_host_and_origin_are_403_even_without_token() {
     let api = MockServer::start().await;
-    let server = start(&api, &["--allowed-origin", "http://localhost:6274"]).await;
+    let server = start(&api, "allowed_origins = [\"http://localhost:6274\"]").await;
     let (status, body) =
         TestServer::send(server.post(&initialize()).header("host", "evil.example")).await;
     assert_eq!(status, 403, "{body}");
-    assert!(body.contains("--allowed-host"), "{body}");
+    assert!(body.contains("`allowed_hosts`"), "{body}");
     let (status, body) = TestServer::send(
         server
             .authed("reader", &initialize())
@@ -365,7 +344,7 @@ async fn foreign_host_and_origin_are_403_even_without_token() {
     )
     .await;
     assert_eq!(status, 403, "{body}");
-    assert!(body.contains("--allowed-origin"), "{body}");
+    assert!(body.contains("`allowed_origins`"), "{body}");
     let (status, _) = TestServer::send(
         server
             .authed("reader", &initialize())
@@ -379,7 +358,7 @@ async fn foreign_host_and_origin_are_403_even_without_token() {
 async fn reader_calls_google_with_the_server_key() {
     let api = MockServer::start().await;
     mount_google(&api, SERVER_GOOGLE_TOKEN, 1).await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
 
     let message = server.rpc("reader", &initialize()).await;
     let text = message.to_string();
@@ -440,7 +419,7 @@ async fn reader_calls_google_with_the_server_key() {
 #[tokio::test]
 async fn token_settings_choose_access_and_toolsets() {
     let api = MockServer::start().await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
     let reader = names(&server.tools("reader").await);
     let writer_tools = server.tools("writer").await;
     let writer = names(&writer_tools);
@@ -454,14 +433,15 @@ async fn token_settings_choose_access_and_toolsets() {
     assert!(writer.contains(&"create_edit".to_owned()), "{writer:?}");
     assert!(reader.contains(&"list_reviews".to_owned()), "{reader:?}");
     assert!(!writer.contains(&"list_reviews".to_owned()), "{writer:?}");
-    // Закоммитить edit (destructive) не может никто: сервер запущен с --allow-write,
-    // и подсказка называет флаг HTTP-режима.
+    // Закоммитить edit (destructive) не может никто: доступ файла — write, и подсказка
+    // называет файл настроек HTTP-режима, а не флаг.
     assert!(!writer.contains(&"commit_edit".to_owned()));
     let message = server
         .rpc("writer", &call("commit_edit", json!({})))
         .await
         .to_string();
-    assert!(message.contains("--allow-destructive"), "{message}");
+    assert!(message.contains("HTTP config file"), "{message}");
+    assert!(!message.contains("--allow"), "{message}");
 }
 
 #[tokio::test]
@@ -469,7 +449,7 @@ async fn client_google_token_is_used_for_one_request() {
     let api = MockServer::start().await;
     // Ключ сервера для этого клиента не используется: токен не выпускается.
     mount_google(&api, CLIENT_GOOGLE_TOKEN, 0).await;
-    let server = start(&api, &[]).await;
+    let server = start(&api, "").await;
 
     // Без своего токена Google — 400, с токеном у клиента ключа сервера — тоже 400.
     let (status, body) = TestServer::send(server.authed("own-google", &initialize())).await;
@@ -512,7 +492,7 @@ async fn firebase_tools_use_their_own_server_token_or_the_client_token() {
             .mount(&api)
             .await;
     }
-    let server = start(&api, &["--toolsets", "apps,firebase-distribution"]).await;
+    let server = start(&api, "toolsets = [\"apps\", \"firebase-distribution\"]").await;
     let result = server
         .rpc(
             "reader",
@@ -546,7 +526,7 @@ impl TestServer {
 #[tokio::test]
 async fn large_request_body_is_413() {
     let api = MockServer::start().await;
-    let server = start(&api, &["--max-request-bytes", "1024"]).await;
+    let server = start(&api, "max_request_bytes = 1024").await;
     let big = call("search_apps", json!({"jq": "x".repeat(4096)}));
     let (status, _) = TestServer::send(server.authed("reader", &big)).await;
     assert_eq!(status, 413);
@@ -557,8 +537,7 @@ async fn large_request_body_is_413() {
 async fn allowed_path_enables_file_tools_on_the_server() {
     let api = MockServer::start().await;
     let files = tempfile::tempdir().unwrap();
-    let dir = files.path().to_str().unwrap();
-    let server = start(&api, &["--allow-path", dir]).await;
+    let server = start(&api, &format!("allow_path = [{:?}]", files.path())).await;
     let tools = server.tools("writer").await;
     let listed = serde_json::to_string(&tools).unwrap();
     assert!(listed.contains("\"save_to\""), "no file arguments");
@@ -572,72 +551,67 @@ async fn allowed_path_enables_file_tools_on_the_server() {
 }
 
 #[test]
-fn flags_and_files_are_checked_at_start() {
-    let fixture = fixture();
-    let (tokens, key) = (fixture.tokens.as_str(), fixture.key.as_str());
+fn settings_and_files_are_checked_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_file(dir.path());
+    let tokens = tokens();
 
-    // Флаги HTTP-режима без --http и флаги stdio с --http — ошибки разбора.
-    for args in [
-        &["--listen", "127.0.0.1:1"][..],
-        &["--access-tokens", tokens],
-        &["--key-file", key],
-        &["--http", "--status"],
-        &["--http", "--dynamic-toolsets"],
+    for (text, expected) in [
+        ("access = \"write\"\n".to_owned(), "no access tokens"),
+        // Токен с записью при сервере только на чтение — ошибка, а не понижение.
+        (tokens.clone(), "token `writer` has access `write`"),
+        (format!("profil = \"x\"\n{tokens}"), "unknown field"),
+        (
+            token("a", "google_token = \"both\""),
+            "`google_token` must be one of: server, client",
+        ),
+        (
+            token("reader", "toolsets = [\" \"]"),
+            "token `reader`: `toolsets` is empty",
+        ),
     ] {
-        assert!(try_parse(args).is_err(), "{args:?}");
+        let err = HttpFile::parse(&text, &HTTP_SPEC).unwrap_err().to_string();
+        assert!(err.contains(expected), "{text}: {err}");
     }
 
-    let err = load(&["--http"]).err().unwrap().to_string();
-    assert!(err.contains("--access-tokens"), "{err}");
-    // Токен с записью при сервере только на чтение — ошибка, а не понижение.
-    let err = format!(
-        "{:#}",
-        load(&["--http", "--access-tokens", tokens, "--key-file", key])
-            .err()
-            .unwrap()
-    );
-    assert!(err.contains("token `writer` has access `write`"), "{err}");
-
-    // Ключ из хранилища: без каталога профилей — подсказка про --key-file.
-    let err = format!(
-        "{:#}",
-        load(&["--http", "--access-tokens", tokens, "--allow-write"])
-            .err()
-            .unwrap()
-    );
-    assert!(err.contains("--key-file"), "{err}");
+    let reader = token("reader", "");
+    for (text, expected) in [
+        // Профиль, а каталога профилей нет — подсказка про `key_file`.
+        (reader.clone(), "`key_file`"),
+        (format!("profile = \"a/b\"\n{key}{reader}"), "a/b"),
+        (
+            format!("{key}toolsets = [\"nope\"]\n{reader}"),
+            "unknown toolset `nope`",
+        ),
+        (
+            format!("{key}{}", token("reader", "toolsets = [\"nope\"]")),
+            "token `reader`: unknown toolset `nope`",
+        ),
+        (
+            format!("{key}allow_path = [\"/\"]\ntools_file = [\"/no/tools.toml\"]\n{reader}"),
+            "/no/tools.toml",
+        ),
+    ] {
+        let err = load_error(&text);
+        assert!(err.contains(expected), "{text}: {err}");
+    }
 
     // Ключ, открытый другим пользователям, — ошибка запуска.
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = format!(
-            "{:#}",
-            load(&[
-                "--http",
-                "--access-tokens",
-                tokens,
-                "--key-file",
-                key,
-                "--allow-write"
-            ])
-            .err()
-            .unwrap()
-        );
+        let path = dir.path().join("service-account.json");
+        let chmod = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        chmod(0o644);
+        let err = load_error(&format!("{key}{reader}"));
         assert!(err.contains("accessible by other users"), "{err}");
-        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        chmod(0o600);
     }
 
-    let setup = load(&[
-        "--http",
-        "--access-tokens",
-        tokens,
-        "--key-file",
-        key,
-        "--allow-write",
-        "--toolsets",
-        "apps",
-    ])
+    let setup = load(&format!(
+        "access = \"write\"\ntoolsets = [\"apps\"]\n{key}{tokens}"
+    ))
     .unwrap();
     assert_eq!(setup.listen.to_string(), DEFAULT_LISTEN);
     assert_eq!(setup.http.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES);
@@ -646,6 +620,9 @@ fn flags_and_files_are_checked_at_start() {
     assert!(!setup.base.options.local_files);
     assert!(setup.base.files.is_disabled());
     assert!(setup.base.config.tokens.is_some());
+    assert_eq!(setup.base.config.timeout, Duration::from_secs(60));
+    assert_eq!(setup.base.config.max_response_bytes, 262_144);
+    assert_eq!(setup.base.transfer_timeout, Duration::from_secs(300));
     assert!(
         setup
             .base
@@ -657,33 +634,284 @@ fn flags_and_files_are_checked_at_start() {
     let debug = format!("{:?}", setup.tokens);
     assert!(debug.contains("reader") && !debug.contains(&hash_hex(&access_token("reader"))));
     let clients = setup.clients().unwrap();
-    assert_eq!(clients.servers.len(), 3);
-    assert_eq!(
-        clients.servers[0].options().toolsets,
-        Some(vec!["apps".to_owned()])
-    );
-    assert_eq!(
-        clients.servers[1].options().toolsets,
-        Some(vec!["apps".to_owned(), "releases".to_owned()])
-    );
+    let toolsets: Vec<_> = clients
+        .servers
+        .iter()
+        .map(|client| client.server.options().toolsets.clone().unwrap().join(","))
+        .collect();
+    assert_eq!(toolsets, ["apps", "apps,releases", "apps"]);
 
-    // Все токены со своим токеном Google: ключ сервера не нужен, а --key-file — ошибка.
-    let own = fixture.dir.path().join("own.toml");
-    std::fs::write(
-        &own,
-        format!(
-            "[[tokens]]\nname = \"own\"\nsha256 = \"{}\"\ngoogle_token = \"client\"\n",
-            hash_hex(&access_token("own"))
-        ),
-    )
+    // Поля файла доходят до сервера.
+    let setup = load(&format!(
+        "listen = \"127.0.0.1:1234\"\nallowed_hosts = [\"mcp.example:443\"]\nprofile = \"team\"\n\
+         timeout = 600\nmax_response_bytes = 1024\nmax_request_bytes = 2048\n{key}{reader}"
+    ))
     .unwrap();
-    let own = own.to_str().unwrap();
-    let setup = load(&["--http", "--access-tokens", own]).unwrap();
+    assert_eq!(setup.listen.to_string(), "127.0.0.1:1234");
+    assert!(
+        setup
+            .http
+            .allowed_hosts
+            .contains(&"mcp.example:443".to_owned())
+    );
+    assert_eq!(setup.http.max_request_bytes, 2048);
+    assert_eq!(setup.base.options.profile.as_deref(), Some("team"));
+    assert_eq!(setup.base.config.timeout, Duration::from_secs(600));
+    assert_eq!(setup.base.config.max_response_bytes, 1024);
+    assert_eq!(setup.base.transfer_timeout, Duration::from_secs(600));
+
+    // Все токены со своим токеном Google: ключ сервера не нужен, а `key_file` — ошибка.
+    let own = token("own", "google_token = \"client\"");
+    let setup = load(&own).unwrap();
     assert!(setup.base.config.tokens.is_none());
     assert!(setup.base.config.service_tokens.is_empty());
-    let err = load(&["--http", "--access-tokens", own, "--key-file", key])
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(err.contains("--key-file is not used"), "{err}");
+    let err = load_error(&format!("{key}{own}"));
+    assert!(err.contains("`key_file` is not used"), "{err}");
+}
+
+/// Профиль каждого типа с правами записи в каталоге `files` и его учётные данные.
+fn profiles(dir: &Path) -> (ProfileRepo, MemoryStore, ProfileAccess) {
+    let files = dir.join("files");
+    std::fs::create_dir(&files).unwrap();
+    let access = ProfileAccess::new(Level::Write, vec![files])
+        .canonicalized()
+        .unwrap();
+    let repo = ProfileRepo::in_dir(dir.join("config"));
+    let store = MemoryStore::new();
+    for kind in [
+        ProfileKind::ServiceAccount,
+        ProfileKind::Gcloud,
+        ProfileKind::Oauth,
+    ] {
+        let name = kind.name();
+        let mut settings = ProfileSettings::default();
+        match kind {
+            ProfileKind::ServiceAccount => {
+                store.set(name, &generated_key("test-project")).unwrap();
+            }
+            ProfileKind::Gcloud => {
+                settings.kind = kind;
+                settings.client_email =
+                    Some("publisher@test-project.iam.gserviceaccount.com".into());
+            }
+            ProfileKind::Oauth => {
+                let credential = user_credential(SCOPES);
+                settings.remember_oauth(&credential);
+                store.set_user(name, &credential).unwrap();
+            }
+        }
+        // Настройки stdio в HTTP-режиме не действуют.
+        settings.set_config(&mcp_kit::settings::ProfileConfig {
+            access: access.clone(),
+            toolsets: vec!["games".into()],
+            dynamic_toolsets: true,
+            tools_file: vec![dir.join("missing.toml")],
+            limits: mcp_kit::settings::Limits {
+                timeout: Some(7),
+                max_response_bytes: Some(7),
+                log_level: Some("trace".into()),
+            },
+        });
+        repo.upsert(name, settings).unwrap();
+    }
+    (repo, store, access)
+}
+
+#[test]
+fn access_is_limited_by_the_profile_of_the_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, store, access) = profiles(dir.path());
+    let levels = |setup: &HttpSetup| -> Vec<AccessLevel> {
+        setup
+            .variants
+            .iter()
+            .map(|variant| variant.access)
+            .collect()
+    };
+    for kind in ["service-account", "gcloud", "oauth"] {
+        // Токен клиента рядом с токенами сервера ограничение не снимает.
+        let text = |level: &str| {
+            format!(
+                "access = \"{level}\"\nprofile = \"{kind}\"\nallow_path = [{:?}]\n{}",
+                access.allow_path[0],
+                tokens(),
+            )
+        };
+        let load = |text: &str, approvals: &Approvals| {
+            HttpSetup::load(parse(text), &store, Some(&repo), Some(approvals))
+        };
+
+        // Не одобрено: только чтение, без каталогов и с пониженными токенами.
+        let approvals = Approvals::default();
+        let setup = load(&text("write"), &approvals).unwrap();
+        let warning = setup.warning.as_deref().unwrap();
+        assert!(warning.contains(&format!("profile `{kind}`")), "{warning}");
+        assert!(warning.contains("play-console-mcp ui"), "{warning}");
+        assert_eq!(setup.base.options.max_access, AccessLevel::Read);
+        assert!(!setup.base.options.local_files);
+        assert!(setup.base.files.is_disabled());
+        assert_eq!(levels(&setup), [AccessLevel::Read; 3]);
+        for client in setup.clients().unwrap().servers {
+            assert_eq!(client.server.options().max_access, AccessLevel::Read);
+            assert!(!client.server.options().local_files);
+        }
+
+        // Одобрено другому профилю — то же самое.
+        approvals.save("other", &access).unwrap();
+        let setup = load(&text("write"), &approvals).unwrap();
+        assert_eq!(setup.base.options.max_access, AccessLevel::Read);
+
+        // Одобрено: права файла действуют, остальные настройки stdio — нет.
+        approvals.save(kind, &access).unwrap();
+        let setup = load(&text("write"), &approvals).unwrap();
+        assert_eq!(setup.warning, None);
+        assert_eq!(setup.base.options.max_access, AccessLevel::Write);
+        assert_eq!(setup.base.files.roots(), access.allow_path);
+        assert_eq!(
+            levels(&setup),
+            [AccessLevel::Read, AccessLevel::Write, AccessLevel::Read]
+        );
+        assert_eq!(setup.base.options.toolsets, None);
+        assert!(!setup.base.options.dynamic_toolsets);
+        assert!(setup.base.options.custom_tools.is_empty());
+        assert_eq!(setup.base.config.timeout, Duration::from_secs(60));
+        assert_eq!(setup.base.config.max_response_bytes, 262_144);
+
+        // Больше, чем в профиле, — ошибка, даже если одобрено больше.
+        let more = ProfileAccess::new(Level::Destructive, access.allow_path.clone());
+        approvals.save(kind, &more).unwrap();
+        let err = load(&text("destructive"), &approvals).err().unwrap();
+        let err = format!("{err:#}");
+        assert!(err.contains("asks for more than profile"), "{err}");
+        let outside = format!(
+            "access = \"write\"\nprofile = \"{kind}\"\nallow_path = [{:?}]\n{}",
+            dir.path(),
+            tokens(),
+        );
+        let err = load(&outside, &approvals).err().unwrap().to_string();
+        assert!(err.contains("asks for more than profile"), "{err}");
+
+        // Хранилище недоступно — только чтение.
+        let broken = Approvals {
+            broken: true,
+            ..Approvals::default()
+        };
+        let setup = load(&text("write"), &broken).unwrap();
+        assert!(setup.warning.is_some());
+        assert_eq!(setup.base.options.max_access, AccessLevel::Read);
+    }
+}
+
+#[test]
+fn access_is_checked_before_the_key_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, _, _) = profiles(dir.path());
+    // В хранилище ключей пусто: первой всё равно приходит ошибка о правах.
+    let text = format!(
+        "access = \"destructive\"\nprofile = \"oauth\"\n{}",
+        token("reader", "")
+    );
+    let load = |text: &str| {
+        let approvals = Approvals::default();
+        let keys = MemoryStore::new();
+        let setup = HttpSetup::load(parse(text), &keys, Some(&repo), Some(&approvals));
+        format!("{:#}", setup.err().unwrap())
+    };
+    let err = load(&text);
+    assert!(err.contains("asks for more than profile"), "{err}");
+    // Профиль без настроек (и профиль по умолчанию) — только чтение.
+    let err = load(&format!("access = \"write\"\n{}", token("reader", "")));
+    assert!(err.contains("profile `default`"), "{err}");
+    let err = load(&token("reader", ""));
+    assert!(err.contains("cannot load profile `default`"), "{err}");
+}
+
+#[test]
+fn access_of_the_file_is_enough_without_credentials_of_a_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, _, _) = profiles(dir.path());
+    let key = key_file(dir.path());
+    // Учётные данные не из профиля: ни его прав, ни одобрения файлу не нужно.
+    for text in [
+        format!("{key}{}", tokens()),
+        token("bot", "access = \"write\"\ngoogle_token = \"client\""),
+    ] {
+        let text = format!(
+            "access = \"destructive\"\nallow_path = [{:?}]\n{text}",
+            dir.path()
+        );
+        let approvals = Approvals {
+            broken: true,
+            ..Approvals::default()
+        };
+        let keys = MemoryStore::new();
+        let setup = HttpSetup::load(parse(&text), &keys, Some(&repo), Some(&approvals)).unwrap();
+        assert_eq!(setup.warning, None);
+        assert_eq!(setup.base.options.max_access, AccessLevel::Destructive);
+        assert!(setup.base.options.local_files);
+        assert!(
+            setup
+                .variants
+                .iter()
+                .any(|variant| variant.access == AccessLevel::Write)
+        );
+    }
+}
+
+#[test]
+fn custom_tools_come_only_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_file(dir.path());
+    let repo = ProfileRepo::in_dir(dir.path());
+    // `tools.toml` пользователя не читается, даже сломанный.
+    std::fs::write(dir.path().join("tools.toml"), "broken").unwrap();
+    let mine = dir.path().join("my.toml");
+    std::fs::write(&mine, crate::cli::tools::tests::SAMPLE).unwrap();
+    let load =
+        |text: &str| HttpSetup::load(parse(text), &MemoryStore::new(), Some(&repo), None).unwrap();
+    let reader = token("reader", "");
+    assert!(
+        load(&format!("{key}{reader}"))
+            .base
+            .options
+            .custom_tools
+            .is_empty()
+    );
+    let setup = load(&format!("{key}tools_file = [{mine:?}]\n{reader}"));
+    assert!(!setup.base.options.custom_tools.is_empty());
+    setup.clients().unwrap();
+}
+
+#[test]
+fn equal_tokens_share_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = [
+        key_file(dir.path()),
+        token("a", "toolsets = [\"apps\"]"),
+        token("b", "toolsets = [\" apps \"]"),
+        token("c", "google_token = \"client\""),
+    ]
+    .concat();
+    let setup = load(&text).unwrap();
+    assert_eq!(setup.variants[0], setup.variants[1]);
+    assert_ne!(setup.variants[0], setup.variants[2]);
+    let clients = setup.clients().unwrap();
+    let names: Vec<_> = clients.servers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "c"]);
+}
+
+#[test]
+fn example_config_is_valid() {
+    let text = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../http.example.toml"
+    ));
+    let file = parse(text);
+    assert_eq!(file.config.access, ProfileAccess::read_only());
+    assert_eq!(file.allowed_hosts, ["play-console-mcp"]);
+    assert_eq!(
+        file.service.key_file.as_deref(),
+        Some(Path::new("/run/secrets/play-console-key"))
+    );
+    assert_eq!(file.tokens.clients().count(), 1);
 }

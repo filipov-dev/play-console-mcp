@@ -1,4 +1,4 @@
-//! Наборы инструментов (`--toolsets`).
+//! Наборы инструментов.
 //!
 //! Набор — несколько ресурсов discovery под коротким английским slug из
 //! `play_console_api::spec::toolsets()`. Набор выбирается точным совпадением slug; `all`
@@ -12,7 +12,7 @@
 
 use play_console_api::spec::{find_toolset, operations, toolsets};
 
-/// Значение `--toolsets`, которое включает все наборы.
+/// Имя, которое включает все наборы.
 pub const ALL_TOOLSETS: &str = "all";
 
 /// Набор инструментов: slug, описание и число операций в спецификации.
@@ -24,11 +24,11 @@ pub struct Toolset {
     pub resources: &'static [&'static str],
     /// Число операций набора в спецификации (без исключённых).
     pub operations: usize,
-    /// Включён без `--toolsets`.
+    /// Включён по умолчанию.
     pub default: bool,
 }
 
-/// Наборы, включённые без `--toolsets` и без настройки профиля, в порядке дополнения.
+/// Наборы, включённые, когда в настройках ничего не выбрано, в порядке дополнения.
 pub fn default_toolsets() -> Vec<&'static str> {
     toolsets()
         .iter()

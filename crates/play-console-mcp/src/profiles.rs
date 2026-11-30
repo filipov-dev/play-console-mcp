@@ -11,7 +11,8 @@
 //!
 //! В файле профилей нет ключей и других секретов: только адрес сервисного аккаунта и
 //! проект (для `auth status`), путь к gcloud, пакеты и бакет отчётов по умолчанию и
-//! настройки доступа.
+//! настройки сервера ([`ProfileSettings::config`]): права, наборы, файлы пользовательских
+//! инструментов и параметры запуска. Их меняет только `play-console-mcp ui`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use mcp_kit::ProfileAccess;
+use mcp_kit::settings::{Limits, ProfileConfig};
 use play_console_api::ServiceAccountKey;
 use play_console_api::auth::{AuthError, KeyStore};
 use serde::{Deserialize, Serialize};
@@ -112,46 +114,84 @@ pub struct ProfileSettings {
     /// MCP-клиент, в котором `connect` зарегистрировал профиль (`claude-code`, `codex`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
-    /// Разрешены операции записи (`serve --allow-write` только сужает права профиля).
+    /// Разрешены операции записи.
     pub allow_write: bool,
     /// Разрешены операции уровня удаления (подразумевает запись).
     pub allow_destructive: bool,
-    /// Дополнительные каталоги для локальных файлов инструментов (`serve --allow-path`
-    /// только сужает их). Абсолютные пути.
+    /// Дополнительные каталоги для локальных файлов инструментов. Абсолютные пути.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_path: Vec<PathBuf>,
-    /// Включённые наборы инструментов (`serve --toolsets`); пустой список — набор по умолчанию.
+    /// Включённые наборы инструментов; пустой список — наборы по умолчанию.
     pub toolsets: Vec<String>,
-    /// Наборы инструментов включаются агентом по запросу (`serve --dynamic-toolsets`).
+    /// Наборы инструментов включаются агентом по запросу.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_toolsets: bool,
+    /// Файлы пользовательских инструментов, кроме `tools.toml`. Абсолютные пути.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools_file: Vec<PathBuf>,
+    /// Таймаут одного запроса к API, секунды.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    /// Предел ответа агенту, байт.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
+    /// Уровень или фильтр логов.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
 }
 
 impl ProfileSettings {
-    /// Действующее разрешение на запись: удаление подразумевает запись.
-    pub fn writes_allowed(&self) -> bool {
-        self.allow_write || self.allow_destructive
+    /// Новый профиль (`connect`, `auth login`): только чтение, наборы включает агент по
+    /// запросу.
+    pub fn new_profile() -> Self {
+        Self {
+            dynamic_toolsets: true,
+            ..Self::default()
+        }
     }
 
-    /// Приводит флаги доступа к действующему уровню: `allow_destructive` включает `allow_write`.
+    /// Приводит права к действующему уровню: `allow_destructive` включает `allow_write`.
     pub fn normalized(mut self) -> Self {
-        self.allow_write = self.writes_allowed();
+        self.allow_write |= self.allow_destructive;
         self
     }
 
-    /// Права профиля: уровень доступа и каталоги. Флаги `serve` их только сужают, на macOS
-    /// они ещё и сверяются с одобренными (см. [`mcp_kit::approval`]).
-    pub fn access(&self) -> ProfileAccess {
-        ProfileAccess::new(
-            mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive),
-            self.allow_path.clone(),
-        )
+    /// Настройки сервера. Права на macOS действуют в пределах одобренных
+    /// (см. [`mcp_kit::approval`]).
+    pub fn config(&self) -> ProfileConfig {
+        ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::from_flags(self.allow_write, self.allow_destructive),
+                self.allow_path.clone(),
+            ),
+            toolsets: self.toolsets.clone(),
+            dynamic_toolsets: self.dynamic_toolsets,
+            tools_file: self.tools_file.clone(),
+            limits: Limits {
+                timeout: self.timeout,
+                max_response_bytes: self.max_response_bytes,
+                log_level: self.log_level.clone(),
+            },
+        }
     }
 
-    /// Записывает права в настройки.
-    pub fn set_access(&mut self, access: &ProfileAccess) {
+    /// Записывает настройки сервера. Данные учётной записи не меняются.
+    pub fn set_config(&mut self, config: &ProfileConfig) {
+        let ProfileConfig {
+            access,
+            toolsets,
+            dynamic_toolsets,
+            tools_file,
+            limits,
+        } = config.clone();
         (self.allow_write, self.allow_destructive) = access.level.to_flags();
-        self.allow_path = access.allow_path.clone();
+        self.allow_path = access.allow_path;
+        self.toolsets = toolsets;
+        self.dynamic_toolsets = dynamic_toolsets;
+        self.tools_file = tools_file;
+        self.timeout = limits.timeout;
+        self.max_response_bytes = limits.max_response_bytes;
+        self.log_level = limits.log_level;
     }
 
     /// Запоминает несекретные данные ключа: адрес сервисного аккаунта и проект. Профиль
@@ -301,12 +341,18 @@ impl ProfileRepo {
         Ok(self.load()?.profiles.remove(name))
     }
 
+    /// Настройки профиля; если его нет в файле — по умолчанию (только чтение).
+    pub fn settings(&self, name: &str) -> anyhow::Result<ProfileSettings> {
+        validate_profile_name(name)?;
+        Ok(self.get(name)?.unwrap_or_default())
+    }
+
     /// Все профили файла по имени.
     pub fn list(&self) -> anyhow::Result<BTreeMap<String, ProfileSettings>> {
         Ok(self.load()?.profiles)
     }
 
-    /// Создаёт или заменяет профиль. Флаги доступа сохраняются нормализованными
+    /// Создаёт или заменяет профиль. Права сохраняются нормализованными
     /// (см. [`ProfileSettings::normalized`]).
     pub fn upsert(&self, name: &str, settings: ProfileSettings) -> anyhow::Result<()> {
         validate_profile_name(name)?;
@@ -360,54 +406,39 @@ pub fn validate_profile_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Профиль, готовый к работе: настройки и учётные данные. `Debug` ключа скрыт
-/// (см. [`ServiceAccountKey`]).
-// Загрузку профиля целиком используют `serve` и `key exec`; `auth status` проверяет части
-// профиля по отдельности, чтобы показать каждую проблему.
-#[derive(Debug, Clone)]
-pub struct Profile {
-    // Настройки читает `serve`; `key exec` нужен только ключ.
-    pub settings: ProfileSettings,
-    pub credentials: Credentials,
-}
-
-impl Profile {
-    /// JSON-ключ сервисного аккаунта профиля; у профилей без ключа — понятная ошибка.
-    pub fn service_account_key(&self, name: &str) -> anyhow::Result<&ServiceAccountKey> {
-        match &self.credentials {
-            Credentials::ServiceAccount(key) => Ok(key),
-            Credentials::Gcloud(account) => bail!(
-                "profile `{name}` uses gcloud impersonation of {} and has no service account \
-                 key to pass on. Run gcloud with the same impersonation instead (for example \
-                 `gcloud --impersonate-service-account=<EMAIL> ...`), or use a profile with a \
-                 JSON key (`play-console-mcp auth login --profile <name> --key-file <PATH>`)",
-                play_console_api::key::mask_email(&account.service_account)
-            ),
-            Credentials::OAuth(_) => bail!(
-                "profile `{name}` signs in with your Google account through an OAuth client and \
-                 has no service account key to pass on. Use a profile with a JSON key \
-                 (`play-console-mcp auth login --profile <name> --key-file <PATH>`)"
-            ),
-        }
+/// JSON-ключ сервисного аккаунта из учётных данных профиля `name`; у профилей без ключа —
+/// понятная ошибка.
+pub fn service_account_key<'a>(
+    credentials: &'a Credentials,
+    name: &str,
+) -> anyhow::Result<&'a ServiceAccountKey> {
+    match credentials {
+        Credentials::ServiceAccount(key) => Ok(key),
+        Credentials::Gcloud(account) => bail!(
+            "profile `{name}` uses gcloud impersonation of {} and has no service account \
+             key to pass on. Run gcloud with the same impersonation instead (for example \
+             `gcloud --impersonate-service-account=<EMAIL> ...`), or use a profile with a \
+             JSON key (`play-console-mcp auth login --profile <name> --key-file <PATH>`)",
+            play_console_api::key::mask_email(&account.service_account)
+        ),
+        Credentials::OAuth(_) => bail!(
+            "profile `{name}` signs in with your Google account through an OAuth client and \
+             has no service account key to pass on. Use a profile with a JSON key \
+             (`play-console-mcp auth login --profile <name> --key-file <PATH>`)"
+        ),
     }
 }
 
-/// Загружает профиль: настройки из `profiles.toml` (если есть) и учётные данные (ключ — из
-/// системного хранилища). Отсутствие ключа — понятная пользователю ошибка с подсказкой.
-pub fn load_profile_with(
-    repo: &ProfileRepo,
+/// Учётные данные профиля с настройками `settings`: ключ — из системного хранилища.
+/// Отсутствие ключа — понятная пользователю ошибка с подсказкой.
+pub fn load_credentials(
+    settings: &ProfileSettings,
     store: &dyn KeyStore,
     name: &str,
-) -> anyhow::Result<Profile> {
-    validate_profile_name(name)?;
-    let settings = repo.get(name)?.unwrap_or_default();
+) -> anyhow::Result<Credentials> {
     if settings.kind == ProfileKind::Gcloud {
         // В хранилище у такого профиля ничего нет: к нему не обращаемся.
-        let credentials = Credentials::Gcloud(settings.gcloud_account(name)?);
-        return Ok(Profile {
-            settings,
-            credentials,
-        });
+        return Ok(Credentials::Gcloud(settings.gcloud_account(name)?));
     }
     let oauth = settings.kind == ProfileKind::Oauth;
     let loaded = if oauth {
@@ -415,8 +446,8 @@ pub fn load_profile_with(
     } else {
         store.get(name).map(Credentials::ServiceAccount)
     };
-    let credentials = match loaded {
-        Ok(credentials) => credentials,
+    match loaded {
+        Ok(credentials) => Ok(credentials),
         Err(AuthError::NotFound { .. }) if oauth => bail!(
             "profile `{name}` has no saved Google sign-in in the system keychain; sign in with \
              `play-console-mcp auth login --profile {name} --oauth-client <client_secret.json>`"
@@ -425,24 +456,16 @@ pub fn load_profile_with(
             err @ (AuthError::NotFound { .. }
             | AuthError::Corrupted { .. }
             | AuthError::OtherKind { .. }),
-        ) => {
-            return Err(err.into());
-        }
+        ) => Err(err.into()),
         Err(err) => {
             let what = if oauth {
                 "the Google sign-in"
             } else {
                 "the service account key"
             };
-            return Err(
-                anyhow::Error::new(err).context(format!("cannot load {what} of profile `{name}`"))
-            );
+            Err(anyhow::Error::new(err).context(format!("cannot load {what} of profile `{name}`")))
         }
-    };
-    Ok(Profile {
-        settings,
-        credentials,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +474,10 @@ mod tests {
 
     use super::*;
     use crate::testing::{generated_key, user_credential};
+
+    fn load(repo: &ProfileRepo, store: &MemoryStore, name: &str) -> anyhow::Result<Credentials> {
+        load_credentials(&repo.settings(name)?, store, name)
+    }
 
     #[test]
     fn oauth_profiles_load_the_sign_in_from_the_keychain() {
@@ -467,22 +494,21 @@ mod tests {
         assert!(!text.contains("secret"), "{text}");
         assert!(!text.contains("testclient"), "{text}");
 
-        let err = load_profile_with(&repo, &store, "me")
-            .unwrap_err()
-            .to_string();
+        let err = load(&repo, &store, "me").unwrap_err().to_string();
         assert!(err.contains("--oauth-client"), "{err}");
 
         store.set_user("me", &credential).unwrap();
-        let profile = load_profile_with(&repo, &store, "me").unwrap();
-        assert!(matches!(&profile.credentials, Credentials::OAuth(c) if *c == credential));
-        assert!(profile.service_account_key("me").is_err());
-        assert_eq!(profile.settings.project_id.as_deref(), Some("test-project"));
+        let credentials = load(&repo, &store, "me").unwrap();
+        assert!(matches!(&credentials, Credentials::OAuth(c) if *c == credential));
+        assert!(service_account_key(&credentials, "me").is_err());
+        assert_eq!(
+            repo.settings("me").unwrap().project_id.as_deref(),
+            Some("test-project")
+        );
 
         // Профиль ключа, у которого в хранилище вход через OAuth-клиент, — понятная ошибка.
         store.set_user("sa", &credential).unwrap();
-        let err = load_profile_with(&repo, &store, "sa")
-            .unwrap_err()
-            .to_string();
+        let err = load(&repo, &store, "sa").unwrap_err().to_string();
         assert!(err.contains("OAuth sign-in"), "{err}");
     }
 
@@ -500,31 +526,99 @@ mod tests {
             allow_path: vec![],
             toolsets: vec!["apps".into(), "releases".into()],
             dynamic_toolsets: true,
+            tools_file: vec![],
+            timeout: None,
+            max_response_bytes: None,
+            log_level: None,
         }
     }
 
     #[test]
-    fn access_round_trip() {
+    fn config_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let repo = ProfileRepo::in_dir(dir.path());
         let mut settings = sample();
-        assert_eq!(settings.access().level, mcp_kit::AccessLevel::Write);
-        let root = dir.path().join("files");
-        settings.set_access(&ProfileAccess::new(
-            mcp_kit::AccessLevel::Destructive,
-            vec![root.clone()],
-        ));
+        assert_eq!(settings.config().access.level, mcp_kit::AccessLevel::Write);
+        let config = ProfileConfig {
+            access: ProfileAccess::new(
+                mcp_kit::AccessLevel::Destructive,
+                vec![dir.path().join("files")],
+            ),
+            toolsets: vec!["vitals".into()],
+            dynamic_toolsets: false,
+            tools_file: vec![dir.path().join("my-tools.toml")],
+            limits: Limits {
+                timeout: Some(15),
+                max_response_bytes: Some(4096),
+                log_level: Some("play_console_mcp=debug".into()),
+            },
+        };
+        settings.set_config(&config);
         assert!(settings.allow_write && settings.allow_destructive);
         repo.upsert("work", settings.clone()).unwrap();
         let text = fs::read_to_string(repo.path()).unwrap();
-        assert!(text.contains("allow_path = ["), "{text}");
+        for field in [
+            "allow_path = [",
+            "tools_file = [",
+            "timeout = 15",
+            "max_response_bytes = 4096",
+            "log_level = \"play_console_mcp=debug\"",
+        ] {
+            assert!(text.contains(field), "{field}: {text}");
+        }
         let loaded = repo.get("work").unwrap().unwrap();
-        assert_eq!(loaded.access().allow_path, vec![root]);
         assert_eq!(loaded, settings);
-        settings.set_access(&ProfileAccess::read_only());
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        assert!(settings.allow_path.is_empty());
-        assert_eq!(repo.list().unwrap().len(), 1);
+        assert_eq!(loaded.config(), config);
+
+        // Настройки по умолчанию убирают необязательные поля, учётная запись остаётся.
+        settings.set_config(&ProfileConfig::default());
+        repo.upsert("work", settings).unwrap();
+        let text = fs::read_to_string(repo.path()).unwrap();
+        for field in [
+            "allow_path",
+            "dynamic_toolsets",
+            "tools_file",
+            "timeout",
+            "max_response_bytes",
+            "log_level",
+        ] {
+            assert!(!text.contains(field), "{field}: {text}");
+        }
+        let account = |settings: ProfileSettings| ProfileSettings {
+            allow_write: false,
+            toolsets: vec![],
+            dynamic_toolsets: false,
+            ..settings
+        };
+        let loaded = repo.get("work").unwrap().unwrap();
+        assert_eq!(loaded.config(), ProfileConfig::default());
+        assert_eq!(loaded, account(sample()));
+    }
+
+    #[test]
+    fn files_of_earlier_versions_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let text = "[profiles.codex]
+client_email = \"publisher@test-project.iam.gserviceaccount.com\"
+project_id = \"test-project\"
+packages = [\"com.example.app\"]
+reports_bucket = \"pubsite_prod_rev_0123456789\"
+client = \"codex\"
+allow_write = true
+allow_destructive = false
+toolsets = [
+    \"apps\",
+    \"releases\",
+]
+dynamic_toolsets = true
+";
+        fs::write(repo.path(), text).unwrap();
+        let settings = repo.get("codex").unwrap().unwrap();
+        assert_eq!(settings, sample());
+        // Без новых настроек файл пишется так же, как прежними версиями.
+        repo.upsert("codex", settings).unwrap();
+        assert_eq!(fs::read_to_string(repo.path()).unwrap(), text);
     }
 
     #[test]
@@ -564,7 +658,7 @@ mod tests {
         fs::write(repo.path(), "[profiles.old]\nallow_destructive = true\n").unwrap();
         let old = repo.get("old").unwrap().unwrap();
         assert!(!old.allow_write);
-        assert!(old.writes_allowed());
+        assert_eq!(old.config().access.level, mcp_kit::AccessLevel::Destructive);
         repo.upsert("old", old).unwrap();
         assert!(repo.get("old").unwrap().unwrap().allow_write);
     }
@@ -617,7 +711,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = ProfileRepo::in_dir(dir.path());
         let store = MemoryStore::new();
-        let err = load_profile_with(&repo, &store, "codex").unwrap_err();
+        let err = load(&repo, &store, "codex").unwrap_err();
         assert!(
             err.to_string().contains("auth login --profile codex"),
             "{err}"
@@ -626,10 +720,11 @@ mod tests {
         let key = generated_key("test-project");
         store.set("codex", &key).unwrap();
         repo.upsert("codex", sample()).unwrap();
-        let profile = load_profile_with(&repo, &store, "codex").unwrap();
-        assert_eq!(profile.settings, sample());
-        assert_eq!(profile.service_account_key("codex").unwrap(), &key);
-        assert!(load_profile_with(&repo, &store, "bad name").is_err());
+        let credentials = load(&repo, &store, "codex").unwrap();
+        assert_eq!(service_account_key(&credentials, "codex").unwrap(), &key);
+        assert_eq!(repo.settings("codex").unwrap(), sample());
+        assert_eq!(repo.settings("other").unwrap(), ProfileSettings::default());
+        assert!(load(&repo, &store, "bad name").is_err());
     }
 
     #[test]
@@ -650,10 +745,15 @@ mod tests {
             text.contains("gcloud = \"/opt/google-cloud-sdk/bin/gcloud\""),
             "{text}"
         );
-        let profile = load_profile_with(&repo, &store, "work").unwrap();
-        assert!(matches!(&profile.credentials, Credentials::Gcloud(a) if *a == account));
-        assert_eq!(profile.settings.project_id.as_deref(), Some("test-project"));
-        let err = profile.service_account_key("work").unwrap_err().to_string();
+        let credentials = load(&repo, &store, "work").unwrap();
+        assert!(matches!(&credentials, Credentials::Gcloud(a) if *a == account));
+        assert_eq!(
+            repo.settings("work").unwrap().project_id.as_deref(),
+            Some("test-project")
+        );
+        let err = service_account_key(&credentials, "work")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("gcloud impersonation"), "{err}");
 
         // Без пути gcloud ищется в PATH; обратно в профиль ключа — без пути к gcloud.
@@ -670,7 +770,7 @@ mod tests {
 
         // Профиль gcloud без адреса — ошибка с подсказкой.
         fs::write(repo.path(), "[profiles.broken]\ntype = \"gcloud\"\n").unwrap();
-        let err = load_profile_with(&repo, &store, "broken").unwrap_err();
+        let err = load(&repo, &store, "broken").unwrap_err();
         assert!(err.to_string().contains("--impersonate"), "{err}");
     }
 }

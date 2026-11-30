@@ -227,7 +227,7 @@ impl PlayConsoleServer {
     pub async fn call(&self, name: &str, args: JsonObject) -> Result<CallToolResult, ErrorData> {
         let registry = self.registry();
         let Some(tool) = registry.get(name) else {
-            // Известный, но выключенный инструмент: агенту объясняем, какой флаг нужен.
+            // Известный, но выключенный инструмент: агенту объясняем, что его включает.
             return match registry.unavailable_reason(name) {
                 Some(reason) => Ok(failure(&ToolError::new(reason))),
                 None => Err(ErrorData::invalid_params(
@@ -860,7 +860,7 @@ pub fn server_instructions(
     } else {
         format!(
             "Enabled toolsets: {enabled_list}; tools of other toolsets (and above the access \
-             level) are not registered, and calling them explains which flag enables them."
+             level) are not registered, and calling them explains what enables them."
         )
     };
     let files_line = if options.http.is_some() {
@@ -951,8 +951,8 @@ pub fn server_instructions(
          distributing it emails the testers, so it needs the destructive level.\n\
          - Finding operations: `api_search` searches all Google Play API operations by words \
          in English or Russian (names, summaries, paths), including tools not enabled here and \
-         operations without a tool, and tells which flag or toolset enables them. Use it when \
-         no listed tool fits. `api_request` calls any path of the Google Play APIs (relative to \
+         operations without a tool, and tells which toolset or setting enables them. Use it \
+         when no listed tool fits. `api_request` calls any path of the Google Play APIs (relative to \
          the service host, like `/androidpublisher/v3/applications/com.example.app/reviews` or \
          `/v1beta1/apps/com.example.app/crashRateMetricSet:query`) within the server's access \
          level; toolsets do not limit it. Prefer the dedicated tool when it is registered: it \
@@ -1009,7 +1009,7 @@ pub fn server_instructions(
 }
 
 /// Уровень доступа для инструкций. В HTTP-режиме уровень задаёт токен доступа клиента
-/// (оператор сервера), а не флаги, которые пользователь передаёт при запуске.
+/// (оператор сервера), а не профиль пользователя.
 fn access_text(level: AccessLevel, http: bool) -> &'static str {
     match (level, http) {
         (AccessLevel::Read, false) => {
@@ -1126,14 +1126,13 @@ mod tests {
         assert!(read.contains("server operator"), "{read}");
         assert!(read.contains("kept on the server"), "{read}");
         assert!(read.contains("has no file directory"), "{read}");
-        // Флаги запуска и команды CLI к пользователю HTTP-сервера не относятся.
-        assert!(!read.contains("--allow-write"), "{read}");
+        // Профиль и команды CLI к пользователю HTTP-сервера не относятся.
         assert!(!read.contains("play-console-mcp ui"), "{read}");
         assert!(!read.contains("auth login"), "{read}");
         assert!(!read.contains("system keychain"), "{read}");
         let write = http(AccessLevel::Write, false, &disabled);
         assert!(write.contains("destructive level"), "{write}");
-        assert!(!write.contains("--allow-destructive"), "{write}");
+        assert!(!write.contains("play-console-mcp ui"), "{write}");
 
         let dir = tempfile::tempdir().unwrap();
         let files = FilePolicy::new(&[dir.path().to_path_buf()]).unwrap();
@@ -1141,7 +1140,7 @@ mod tests {
         assert!(own.contains("Google access token that the user's"), "{own}");
         assert!(own.contains("probably expired"), "{own}");
         assert!(own.contains("paths on the server"), "{own}");
-        assert!(!own.contains("--allow-path"), "{own}");
+        assert!(!own.contains("play-console-mcp ui"), "{own}");
     }
 
     #[test]

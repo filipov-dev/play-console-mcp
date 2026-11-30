@@ -9,21 +9,19 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
-# HTTP-режим (`serve --http`): маршруты и сервер поверх hyper.
+# HTTP-режим (`serve --http-config`): маршруты и сервер поверх hyper.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 dirs = "7.0.0"
-# Права профиля, одобрение прав на macOS, команды `call` и `ui`: общие для серверов filipov-dev.
-mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.2.1" }
-play-console-api = { version = "0.3.3", path = "../play-console-api" }
-play-console-mcp-core = { version = "0.3.3", path = "../play-console-mcp-core" }
+# Настройки и права профиля, одобрение прав на macOS, файл настроек HTTP-режима, команды
+# `call` и `ui`: общие для серверов filipov-dev.
+mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.3.0" }
+play-console-api = { version = "0.4.0", path = "../play-console-api" }
+play-console-mcp-core = { version = "0.4.0", path = "../play-console-mcp-core" }
 rmcp = { version = "3.8.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# Хеши токенов доступа HTTP-режима и их сравнение за постоянное время.
-sha2 = "0.10.9"
-subtle = "2.6.1"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "process", "signal", "io-util", "io-std", "time", "net", "sync"] }
 tokio-util = "0.7.20"
@@ -50,6 +48,8 @@ rmcp = { version = "3.8.0", default-features = false, features = ["client", "ser
 # Запросы к HTTP-режиму в тестах.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 rsa = { version = "=0.10.0-rc.22", features = ["pkcs1v15"] }
+# Хеши токенов доступа в тестах HTTP-режима.
+sha2 = "0.10.9"
 wiremock = "0.6.5"
 
 [lints]
