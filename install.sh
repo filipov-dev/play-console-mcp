@@ -23,6 +23,10 @@ BIN_NAME="play-console-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.4.1 play-console-mcp-v0.4.1-macos-universal.tar.gz 38367325f764f8f411655945e980f7f9578562fee56cc91a084489fb7b69000a https://github.com/filipov-dev/play-console-mcp/releases/download/v0.4.1/play-console-mcp-v0.4.1-macos-universal.tar.gz
+v0.4.1 play-console-mcp-v0.4.1-linux-x86_64.tar.gz 2df482339333361aaf9c2401c63e23021b254dab2802fc68a7cd7df80688bd38 https://github.com/filipov-dev/play-console-mcp/releases/download/v0.4.1/play-console-mcp-v0.4.1-linux-x86_64.tar.gz
+v0.4.1 play-console-mcp-v0.4.1-linux-aarch64.tar.gz 8a654209e4aa856abfed11b2ea75d61f095e23979463036f03af92fc8ae68c75 https://github.com/filipov-dev/play-console-mcp/releases/download/v0.4.1/play-console-mcp-v0.4.1-linux-aarch64.tar.gz
+v0.4.1 SHA256SUMS - https://github.com/filipov-dev/play-console-mcp/releases/download/v0.4.1/SHA256SUMS
 v0.4.0 play-console-mcp-v0.4.0-macos-universal.tar.gz 5b5bbdeda5b7e73a6c7f92c3654cdf59b940e57cfea6f334af0503d1b94427aa https://github.com/filipov-dev/play-console-mcp/releases/download/v0.4.0/play-console-mcp-v0.4.0-macos-universal.tar.gz
 v0.4.0 play-console-mcp-v0.4.0-linux-x86_64.tar.gz 182655f9fdad64559c044cc5bfed819edbbe6bc6dec03558a519a4fe25e158fe https://github.com/filipov-dev/play-console-mcp/releases/download/v0.4.0/play-console-mcp-v0.4.0-linux-x86_64.tar.gz
 v0.4.0 play-console-mcp-v0.4.0-linux-aarch64.tar.gz e8f22d077cfe66983bfa5b38905ddc2e1c691a17a0cf2dced63192ed568da0ae https://github.com/filipov-dev/play-console-mcp/releases/download/v0.4.0/play-console-mcp-v0.4.0-linux-aarch64.tar.gz
