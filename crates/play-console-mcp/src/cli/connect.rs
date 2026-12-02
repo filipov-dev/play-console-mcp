@@ -11,6 +11,9 @@
 //! `--silent` — тихий режим: ни вопросов, ни браузера, ни вывода, кроме ошибок; запись в
 //! клиент — как с `--yes` (чужую запись без `--force` не заменяет).
 //!
+//! Запись Claude Code, которая при замене потеряла бы переменные окружения, — ошибка до
+//! любых вопросов и изменений ([`claude::is_up_to_date`]).
+//!
 //! Ключ не проходит через агента и не попадает ни в аргументы, ни в конфигурацию клиента:
 //! клиент получает только команду `play-console-mcp serve --profile <профиль>`.
 //!
@@ -23,6 +26,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use clap::Args;
+use mcp_kit::exe::registration_path;
+use mcp_kit::registrations::ConfigPaths;
 use play_console_api::ServiceAccountKey;
 use play_console_api::auth::{AuthError, KeyStore, KeyringStore};
 
@@ -31,6 +36,7 @@ use crate::browser::{BrowserDecision, BrowserEnv, decide};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
     ClientKind, RegisterOptions, Registration, Scope, ServerSpec, codex, default_server_name,
+    validate_new_server_name,
 };
 use crate::credentials::Credentials;
 use crate::guide::{GuideOptions, PLAY_CONSOLE_USERS_URL, SERVICE_ACCOUNTS_URL};
@@ -71,7 +77,11 @@ that tool names mcp__<server>__<tool> stay within the 64-character limit of clie
 
 If the client already runs this command, re-running connect changes nothing there. An entry of \
 the same profile with other arguments (for example, flags of earlier versions) is replaced; in \
-Codex only its `command` and `args` change, and the rest is kept. An entry with the same name that runs another server or another profile is replaced only after an \
+Codex only its `command` and `args` change, and the rest is kept. A Claude Code entry can only \
+be removed and added again, and connect does not read the values of its environment \
+variables: if the new entry would lose them, connect fails and changes nothing, even with \
+--yes, --force or --dry-run, and shows the command to put into the entry by hand. An entry \
+with the same name that runs another server or another profile is replaced only after an \
 explicit answer or with --force. --dry-run shows what would change and changes nothing.
 
 Links open in the default browser; over SSH, without a graphical session or with --no-browser \
@@ -147,7 +157,7 @@ impl ConnectArgs {
 }
 
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
-    let exe = std::env::current_exe().context("cannot determine the path of play-console-mcp")?;
+    let exe = registration_path().context("cannot determine the path of play-console-mcp")?;
     let codex_home = match args.client {
         ClientKind::Codex => codex::default_codex_home()?,
         ClientKind::ClaudeCode => PathBuf::new(),
@@ -167,6 +177,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         ui,
         exe,
         codex_home,
+        client_configs: ConfigPaths::discover(std::env::current_dir().ok().as_deref()),
         browser: decide(args.no_browser || args.silent, &BrowserEnv::current()),
         downloads: dirs::download_dir(),
     };
@@ -183,6 +194,8 @@ pub struct ConnectEnv<'a, V> {
     pub ui: &'a mut dyn Ui,
     pub exe: PathBuf,
     pub codex_home: PathBuf,
+    /// Где искать записи Claude Code; `.mcp.json` — в текущем каталоге.
+    pub client_configs: ConfigPaths,
     /// Открывать ли ссылки в браузере (решается в `run` по флагу и окружению).
     pub browser: BrowserDecision,
     /// Папка загрузок, где мастер ищет скачанный ключ.
@@ -202,14 +215,24 @@ pub async fn connect<V: KeyVerifier>(
         .name
         .clone()
         .unwrap_or_else(|| default_server_name(profile));
+    validate_new_server_name(&name)?;
     let spec = ServerSpec::new(&name, &env.exe, profile)?;
     let existing = env.repo.get(profile)?;
     let new_profile = existing.is_none();
     let mut settings = existing.unwrap_or_else(ProfileSettings::new_profile);
-    match client {
-        ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
-        ClientKind::Codex => codex::ensure_scope(args.scope)?,
-    }
+    let claude_up_to_date = match client {
+        ClientKind::ClaudeCode => {
+            let up_to_date = claude::is_up_to_date(&env.client_configs, args.scope, &spec)?;
+            if !up_to_date {
+                claude::ensure_available(env.runner)?;
+            }
+            up_to_date
+        }
+        ClientKind::Codex => {
+            codex::ensure_scope(args.scope)?;
+            false
+        }
+    };
 
     let new_key_file = if args.dry_run {
         dry_run_key(env, args, profile, &settings).await?;
@@ -240,6 +263,13 @@ pub async fn connect<V: KeyVerifier>(
 
     let options = args.register_options();
     let outcome = match client {
+        ClientKind::ClaudeCode if claude_up_to_date => {
+            env.ui.say(&format!(
+                "Claude Code already has MCP server `{name}` with this command; nothing to \
+                 change."
+            ));
+            Registration::UpToDate
+        }
         ClientKind::ClaudeCode => claude::register(env.runner, env.ui, args.scope, &spec, options)?,
         ClientKind::Codex => codex::register(env.ui, &env.codex_home, &spec, options)?,
     };
@@ -526,12 +556,12 @@ mod tests {
     use mcp_kit::settings::{Limits, ProfileConfig};
     use mcp_kit::{AccessLevel, ProfileAccess};
     use play_console_api::auth::MemoryStore;
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::browser::SkipReason;
     use crate::clients::TEST_EXE;
-    use crate::clients::claude::testing::{FakeRunner, exists, get_output};
+    use crate::clients::claude::testing::{FakeRunner, config_paths, exists, get_output};
     use crate::guide::{
         ANDROID_PUBLISHER_API_URL, PROJECTS_URL, REPORTING_API_URL, SERVICE_ACCOUNT_CREATE_URL,
     };
@@ -608,10 +638,22 @@ mod tests {
                 ui: &mut self.ui,
                 exe: PathBuf::from(TEST_EXE),
                 codex_home: self.codex_home.clone(),
+                client_configs: config_paths(self.dir.path()),
                 browser: self.browser,
                 downloads: None,
             };
             connect(&mut env, args).await
+        }
+
+        /// Запись `play-console` пользователя в Claude Code с командой `command` и переменной.
+        fn write_claude_entry(&self, command: &str) {
+            let config = json!({"mcpServers": {"play-console": {
+                "command": command,
+                "args": ["serve", "--profile", "default"],
+                "env": {"HTTPS_PROXY": "s3cr3t"},
+            }}});
+            let path = config_paths(self.dir.path()).claude_json.unwrap();
+            fs::write(path, config.to_string()).unwrap();
         }
 
         fn codex_config(&self) -> Option<String> {
@@ -1112,6 +1154,7 @@ mod tests {
                 ui: &mut ui,
                 exe: PathBuf::from(TEST_EXE),
                 codex_home: fx.codex_home.clone(),
+                client_configs: config_paths(fx.dir.path()),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
                 downloads: None,
             };
@@ -1133,6 +1176,7 @@ mod tests {
             ui: &mut ui,
             exe: PathBuf::from(TEST_EXE),
             codex_home: fx.codex_home.clone(),
+            client_configs: config_paths(fx.dir.path()),
             browser: BrowserDecision::Skip(SkipReason::Flag),
             downloads: None,
         };
@@ -1318,20 +1362,45 @@ mod tests {
     #[tokio::test]
     async fn claude_rerun_with_the_same_command_is_up_to_date() {
         let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
-        fx.runner.results = [
-            claude::CommandOutput {
-                success: true,
-                ..Default::default()
-            },
-            exists(),
-            get_output(TEST_EXE, &["serve", "--profile", "default"]),
-        ]
-        .into();
+        fx.write_claude_entry(TEST_EXE);
         let mut args = args(ClientKind::ClaudeCode);
-        args.yes = true;
-        fx.connect(&args).await.unwrap();
-        assert_eq!(fx.runner.calls.len(), 3, "{:?}", fx.runner.calls);
-        assert!(fx.ui.text().contains("already runs"), "{}", fx.ui.text());
+        for dry_run in [true, false] {
+            args.dry_run = dry_run;
+            fx.ui = ScriptedUi::default();
+            fx.connect(&args).await.unwrap();
+            let text = fx.ui.text();
+            assert!(text.contains("nothing to change"), "{text}");
+            assert_eq!(text.contains("already runs"), !dry_run, "{text}");
+            assert!(fx.ui.questions.is_empty());
+        }
+        assert!(fx.runner.calls.is_empty(), "{:?}", fx.runner.calls);
+        assert_eq!(
+            fx.settings(DEFAULT_PROFILE).client.as_deref(),
+            Some("claude-code")
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_entry_with_variables_is_not_replaced() {
+        for (yes, force, dry_run) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE, PROJECT);
+            let settings = fx.settings(DEFAULT_PROFILE);
+            fx.write_claude_entry("/old/play-console-mcp");
+            let mut args = args(ClientKind::ClaudeCode);
+            (args.yes, args.force, args.dry_run) = (yes, force, dry_run);
+            let err = fx.connect(&args).await.unwrap_err().to_string();
+            assert!(err.contains("(HTTPS_PROXY)"), "{err}");
+            assert!(err.contains("serve --profile default`"), "{err}");
+            assert!(!err.contains("s3cr3t"), "{err}");
+            assert!(fx.runner.calls.is_empty(), "{:?}", fx.runner.calls);
+            assert!(fx.ui.output.is_empty() && fx.ui.questions.is_empty());
+            assert_eq!(fx.settings(DEFAULT_PROFILE), settings);
+        }
     }
 
     #[tokio::test]

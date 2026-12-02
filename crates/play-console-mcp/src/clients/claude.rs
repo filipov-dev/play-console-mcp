@@ -1,16 +1,20 @@
 //! Claude Code: регистрация через `claude mcp add`.
 //!
 //! Конфигурацию Claude Code (`~/.claude.json`, `.mcp.json`) напрямую не правим — только через
-//! его CLI, чтобы не зависеть от внутреннего формата файлов и не задеть чужие записи.
+//! его CLI, чтобы не задеть чужие записи. Читаем её только затем, чтобы замена записи не
+//! потеряла переменные окружения ([`is_up_to_date`]).
 
 use std::io;
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, bail};
+use mcp_kit::registrations::ConfigPaths;
+use mcp_kit::replacement::{self, ClaudeScope, NewEntry, Replacement};
 
 use super::{
-    Existing, RegisterOptions, Registration, Scope, ServerSpec, confirm_foreign_replacement,
-    shell_join,
+    Existing, IDENTITY, RegisterOptions, Registration, Scope, ServerSpec,
+    confirm_foreign_replacement, shell_join,
 };
 use crate::ui::Ui;
 
@@ -116,14 +120,54 @@ fn already_exists(output: &CommandOutput) -> bool {
     text.contains("already exists")
 }
 
-/// Запись сервера по выводу `claude mcp get` (строки `Scope:`, `Command:`, `Args:`).
+/// Проверяет по конфигурации Claude Code запись `spec.name` в области `scope`. `true` — она
+/// уже запускает эту команду, менять нечего.
+///
+/// `claude mcp` не меняет готовую запись: её удаляют и добавляют новую, а значений её
+/// переменных окружения программа не знает. Поэтому замена, которая потеряла бы переменные, —
+/// ошибка. Без нужного файла (он есть, но не читается) этого не узнать, и это тоже ошибка.
+/// Проверять нужно до первого вызова `claude`.
+pub fn is_up_to_date(paths: &ConfigPaths, scope: Scope, spec: &ServerSpec) -> anyhow::Result<bool> {
+    let new = NewEntry {
+        scope: match scope {
+            Scope::User => ClaudeScope::User,
+            Scope::Project => ClaudeScope::Project,
+            Scope::Local => ClaudeScope::Local,
+        },
+        name: &spec.name,
+        command: Path::new(&spec.command),
+        args: &spec.args,
+    };
+    match replacement::check(paths, &IDENTITY, new) {
+        Err(problem) => bail!(
+            "cannot check whether Claude Code already has MCP server `{}`: {problem}. Nothing \
+             was changed",
+            spec.name
+        ),
+        Ok(Replacement::Allowed) => Ok(false),
+        Ok(Replacement::UpToDate) => Ok(true),
+        Ok(Replacement::LosesEnv(names)) => bail!(
+            "MCP server `{}` in Claude Code ({} scope) has environment variables ({}) that the \
+             new entry would lose: Claude Code can only replace the whole entry, and \
+             {} does not read their values. Nothing was changed. To keep the \
+             variables, change the command of the entry by hand to `{}`. If you do not need \
+             them, remove the entry yourself with `{}` and run connect again",
+            spec.name,
+            scope.as_str(),
+            names.join(", "),
+            IDENTITY.exe_stem,
+            spec.display(),
+            display(&remove_args(scope, &spec.name)),
+        ),
+    }
+}
+
+/// Запись сервера по выводу `claude mcp get` (строки `Command:`, `Args:`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
-    /// Область записи; `None`, если строку не разобрать.
-    scope: Option<Scope>,
     command: Option<String>,
-    /// Аргументы по пробелам: Claude Code склеивает их без кавычек. В своей команде
-    /// пробелов нет, а запись с другими аргументами всё равно заменяется.
+    /// Аргументы по пробелам: Claude Code склеивает их без кавычек. Нужны только для
+    /// профиля, а в его имени пробелов нет.
     args: Vec<String>,
 }
 
@@ -139,19 +183,7 @@ impl Entry {
                 .lines()
                 .find_map(|line| line.trim().strip_prefix(name).map(str::trim))
         };
-        // `Scope: User config (available in all your projects)`, `Local config (...)`,
-        // `Project config (...)`.
-        let scope = field("Scope:").and_then(|value| {
-            let first = value.split_whitespace().next()?.to_ascii_lowercase();
-            match first.as_str() {
-                "user" => Some(Scope::User),
-                "project" => Some(Scope::Project),
-                "local" => Some(Scope::Local),
-                _ => None,
-            }
-        });
         Some(Self {
-            scope,
             command: field("Command:").map(str::to_owned),
             args: field("Args:")
                 .unwrap_or_default()
@@ -167,14 +199,6 @@ impl Entry {
             self.args.iter().map(String::as_str),
             profile,
         )
-    }
-
-    /// Запись в той же области запускает ровно ту же команду. Если вывод разобрать не
-    /// удалось, запись считается другой: её заменят по обычным правилам.
-    fn is_same(&self, scope: Scope, spec: &ServerSpec) -> bool {
-        self.scope == Some(scope)
-            && self.command.as_deref() == Some(spec.command.as_str())
-            && self.args == spec.args
     }
 }
 
@@ -195,9 +219,10 @@ fn run_ok(runner: &mut dyn CommandRunner, args: &[String]) -> anyhow::Result<()>
 /// Регистрирует сервер в Claude Code.
 ///
 /// Своя запись с тем же именем и профилем заменяется после подтверждения (или сразу с
-/// `yes`); если она уже запускает ту же команду, ничего не меняется. Чужая запись или
-/// запись другого профиля заменяется только после явного ответа в терминале или с `force`:
-/// `yes` её не перезаписывает. С `dry_run` выполняется только `claude mcp get`.
+/// `yes`). Чужая запись или запись другого профиля заменяется только после явного ответа в
+/// терминале или с `force`: `yes` её не перезаписывает. С `dry_run` выполняется только
+/// `claude mcp get`. Запись заменяется целиком: что она уже такая или потеряет переменные,
+/// проверяют до вызова ([`is_up_to_date`] в `connect`, свои проверки в `ui`).
 pub fn register(
     runner: &mut dyn CommandRunner,
     ui: &mut dyn Ui,
@@ -214,7 +239,7 @@ pub fn register(
     ));
 
     if options.dry_run {
-        return dry_run(runner, ui, scope, spec, options);
+        return dry_run(runner, ui, spec, options);
     }
     if !options.yes && !ui.confirm("Register the server in Claude Code?", false)? {
         return Ok(Registration::Declined);
@@ -228,17 +253,8 @@ pub fn register(
         bail!("`{}` failed: {}", display(&add), output.stderr.trim());
     }
 
-    let entry = Entry::parse(&run_checked(runner, &get_args(name))?);
-    if entry
-        .as_ref()
-        .is_some_and(|entry| entry.is_same(scope, spec))
-    {
-        ui.say(&format!(
-            "Claude Code already has MCP server `{name}` with this command; nothing to change."
-        ));
-        return Ok(Registration::UpToDate);
-    }
-    let existing = entry.map_or(Existing::Foreign, |entry| entry.existing(&spec.profile));
+    let existing = Entry::parse(&run_checked(runner, &get_args(name))?)
+        .map_or(Existing::Foreign, |entry| entry.existing(&spec.profile));
     let remove = remove_args(scope, name);
     ui.say(&format!(
         "Claude Code already has MCP server `{name}` ({}). It will be replaced:\n  {}\n  {}",
@@ -263,7 +279,6 @@ pub fn register(
 fn dry_run(
     runner: &mut dyn CommandRunner,
     ui: &mut dyn Ui,
-    scope: Scope,
     spec: &ServerSpec,
     options: RegisterOptions,
 ) -> anyhow::Result<Registration> {
@@ -274,12 +289,6 @@ fn dry_run(
         ));
         return Ok(Registration::DryRun);
     };
-    if entry.is_same(scope, spec) {
-        ui.say(&format!(
-            "Claude Code already has MCP server `{name}` with this command; nothing would change."
-        ));
-        return Ok(Registration::UpToDate);
-    }
     let existing = entry.existing(&spec.profile);
     let condition = match existing {
         Existing::SameProfile => "after confirmation",
@@ -314,6 +323,15 @@ pub mod testing {
                 success: true,
                 ..Default::default()
             }))
+        }
+    }
+
+    /// Конфигурация Claude Code во временном каталоге `dir`, который считается текущим.
+    pub fn config_paths(dir: &Path) -> ConfigPaths {
+        ConfigPaths {
+            claude_json: Some(dir.join("claude.json")),
+            project_mcp_json: Some(dir.join(".mcp.json")),
+            codex_config: None,
         }
     }
 
@@ -353,9 +371,15 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{FakeRunner, exists, get_output, not_found};
+    use std::fs;
+    use std::path::PathBuf;
+
+    use serde_json::{Value, json};
+
+    use super::testing::{FakeRunner, config_paths, exists, get_output, not_found};
     use super::*;
     use crate::clients::TEST_EXE;
+    use crate::profiles::PROFILE_ENV;
     use crate::ui::testing::ScriptedUi;
 
     const OWN: &str = "/opt/homebrew/bin/play-console-mcp";
@@ -427,7 +451,6 @@ mod tests {
     fn parses_existing_entries() {
         let entry = |output: CommandOutput| Entry::parse(&output).unwrap();
         let own = entry(get_output(OWN, &["serve", "--profile", "default"]));
-        assert_eq!(own.scope, Some(Scope::User));
         assert_eq!(own.existing("default"), Existing::SameProfile);
         assert_eq!(
             entry(get_output(OWN, &["serve", "--profile", "work"])).existing("default"),
@@ -438,29 +461,13 @@ mod tests {
             Existing::Foreign
         );
         assert_eq!(Entry::parse(&not_found()), None);
-
-        let same = entry(get_output(TEST_EXE, &["serve", "--profile", "default"]));
-        assert!(same.is_same(Scope::User, &spec()));
-        // Та же команда в другой области — другая запись.
-        assert!(!same.is_same(Scope::Local, &spec()));
-        let local = Entry {
-            scope: Some(Scope::Local),
-            ..same.clone()
-        };
-        assert!(local.is_same(Scope::Local, &spec()));
-        let unknown_scope = Entry {
-            scope: None,
-            ..same
-        };
-        assert!(!unknown_scope.is_same(Scope::User, &spec()));
     }
 
     #[test]
-    fn entry_with_old_flags_is_the_same_profile_but_another_command() {
+    fn entry_with_old_flags_is_the_same_profile() {
         let dir = r"C:\Users\Jane Doe\My Projects\app";
         let args = ["serve", "--profile", "default", "--allow-path", dir];
         let entry = Entry::parse(&get_output(TEST_EXE, &args)).unwrap();
-        assert!(!entry.is_same(Scope::User, &spec()));
         assert_eq!(entry.existing("default"), Existing::SameProfile);
     }
 
@@ -516,19 +523,93 @@ mod tests {
         assert!(runner.calls.is_empty());
     }
 
+    /// `mcpServers` с одной записью `play-console`: команда, `serve --profile default` и
+    /// переменные окружения `env`.
+    fn servers(command: &str, env: Value) -> Value {
+        json!({"play-console": {
+            "command": command, "args": ["serve", "--profile", "default"], "env": env,
+        }})
+    }
+
+    fn write_json(path: Option<&PathBuf>, value: &Value) {
+        fs::write(path.unwrap(), value.to_string()).unwrap();
+    }
+
     #[test]
-    fn same_command_is_up_to_date() {
-        let mut runner = runner(vec![
-            exists(),
-            get_output(TEST_EXE, &["serve", "--profile", "default"]),
-        ]);
-        let mut ui = ScriptedUi::default();
-        let outcome = register(&mut runner, &mut ui, Scope::User, &spec(), yes()).unwrap();
-        assert_eq!(outcome, Registration::UpToDate);
-        assert_eq!(
-            runner.calls,
-            [add_args(Scope::User, &spec()), get_args("play-console")]
-        );
+    fn replacement_that_loses_variables_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = config_paths(dir.path());
+        // Файлов нет: добавится новая запись.
+        for scope in [Scope::User, Scope::Project, Scope::Local] {
+            assert!(!is_up_to_date(&paths, scope, &spec()).unwrap());
+        }
+
+        let env = json!({"HTTPS_PROXY": "s3cr3t", "RUST_LOG": "s3cr3t", PROFILE_ENV: "default"});
+        let old = servers(OWN, env.clone());
+        let user = json!({"mcpServers": old});
+        let local = json!({"projects": {dir.path().to_str().unwrap(): {"mcpServers": old}}});
+        for (scope, path, config) in [
+            (Scope::User, &paths.claude_json, &user),
+            (Scope::Project, &paths.project_mcp_json, &user),
+            (Scope::Local, &paths.claude_json, &local),
+        ] {
+            write_json(path.as_ref(), config);
+            let err = is_up_to_date(&paths, scope, &spec())
+                .unwrap_err()
+                .to_string();
+            for text in [
+                "`play-console`",
+                "(HTTPS_PROXY, RUST_LOG)",
+                &format!("by hand to `{}`", spec().display()),
+                &format!(
+                    "`claude mcp remove --scope {} play-console`",
+                    scope.as_str()
+                ),
+            ] {
+                assert!(err.contains(text), "{text}: {err}");
+            }
+            assert!(!err.contains("s3cr3t"), "{err}");
+            // Запись другой области не мешает.
+            for other in [Scope::User, Scope::Project, Scope::Local] {
+                assert_eq!(
+                    is_up_to_date(&paths, other, &spec()).is_err(),
+                    other == scope
+                );
+            }
+
+            // Та же команда: менять нечего, переменные останутся.
+            let same = config
+                .to_string()
+                .replace(OWN, &TEST_EXE.replace('\\', r"\\"));
+            fs::write(path.as_ref().unwrap(), same).unwrap();
+            assert!(is_up_to_date(&paths, scope, &spec()).unwrap());
+            fs::remove_file(path.as_ref().unwrap()).unwrap();
+        }
+
+        // Без переменных и с одной переменной профиля запись можно заменить.
+        for env in [json!({}), json!({PROFILE_ENV: "default"})] {
+            let config = json!({"mcpServers": servers(OWN, env)});
+            write_json(paths.claude_json.as_ref(), &config);
+            assert!(!is_up_to_date(&paths, Scope::User, &spec()).unwrap());
+        }
+        // Чужую запись заменяют только после явного ответа, её переменные не нужны.
+        let config = json!({"mcpServers": servers("npx", env)});
+        write_json(paths.claude_json.as_ref(), &config);
+        assert!(!is_up_to_date(&paths, Scope::User, &spec()).unwrap());
+    }
+
+    #[test]
+    fn unreadable_config_of_the_scope_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = config_paths(dir.path());
+        fs::write(paths.claude_json.as_ref().unwrap(), "{").unwrap();
+        for scope in [Scope::User, Scope::Local] {
+            let err = is_up_to_date(&paths, scope, &spec())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("claude.json"), "{err}");
+        }
+        assert!(!is_up_to_date(&paths, Scope::Project, &spec()).unwrap());
     }
 
     #[test]
@@ -638,28 +719,21 @@ mod tests {
             ..Default::default()
         };
         let cases = [
-            (not_found(), Registration::DryRun, "would be added"),
-            (
-                get_output(TEST_EXE, &["serve", "--profile", "default"]),
-                Registration::UpToDate,
-                "nothing would change",
-            ),
+            (not_found(), "would be added"),
             (
                 get_output(OWN, &["serve", "--profile", "default"]),
-                Registration::DryRun,
                 "replaced after confirmation",
             ),
             (
                 get_output("npx", &["other"]),
-                Registration::DryRun,
                 "only after an explicit answer",
             ),
         ];
-        for (output, expected, text) in cases {
+        for (output, text) in cases {
             let mut runner = runner(vec![output]);
             let mut ui = ScriptedUi::default();
             let outcome = register(&mut runner, &mut ui, Scope::User, &spec(), options).unwrap();
-            assert_eq!(outcome, expected);
+            assert_eq!(outcome, Registration::DryRun);
             assert_eq!(runner.calls, [get_args("play-console")]);
             assert!(ui.questions.is_empty());
             assert!(ui.text().contains(text), "{text}: {}", ui.text());
@@ -684,9 +758,6 @@ mod tests {
     /// чтобы не зависеть от прав на исполнение и PATH.
     #[cfg(unix)]
     mod fake_cli {
-        use std::fs;
-        use std::path::{Path, PathBuf};
-
         use super::*;
 
         const SCRIPT: &str = r#"#!/bin/sh
@@ -736,7 +807,7 @@ esac
         }
 
         #[test]
-        fn registers_idempotently_with_a_fake_claude() {
+        fn registers_and_replaces_with_a_fake_claude() {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join(CLAUDE_PROGRAM);
             fs::write(&script, SCRIPT).unwrap();
@@ -749,15 +820,7 @@ esac
             let entry = fs::read_to_string(dir.path().join("entry")).unwrap();
             assert_eq!(entry.trim(), format!("{TEST_EXE} serve --profile default"));
 
-            // Повторный запуск ничего не меняет: ни remove, ни второго add.
-            let outcome = register(&mut runner, &mut ui, Scope::User, &spec(), yes()).unwrap();
-            assert_eq!(outcome, Registration::UpToDate);
-            let calls = read_calls(dir.path());
-            assert_eq!(calls.len(), 4, "{calls:?}");
-            assert!(
-                calls.iter().all(|call| !call.contains("remove")),
-                "{calls:?}"
-            );
+            assert_eq!(read_calls(dir.path()).len(), 2);
 
             // Чужая запись: с --yes — отказ, с --force — замена.
             fs::write(dir.path().join("entry"), "npx some-other-server\n").unwrap();

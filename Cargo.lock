@@ -2057,8 +2057,8 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcp-kit"
-version = "0.3.0"
-source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.3.0#95460aa644653e551fc1fec7cfd5e57d656b4b9e"
+version = "0.3.1"
+source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.3.1#dde627a0843730025d7799fa9989a9ac2715274f"
 dependencies = [
  "clap",
  "dirs",
@@ -2435,7 +2435,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "play-console-api"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2459,7 +2459,7 @@ dependencies = [
 
 [[package]]
 name = "play-console-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "play-console-mcp-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "futures",
  "jaq-core",

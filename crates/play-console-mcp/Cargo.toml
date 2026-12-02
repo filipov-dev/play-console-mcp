@@ -16,9 +16,9 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 dirs = "7.0.0"
 # Настройки и права профиля, одобрение прав на macOS, файл настроек HTTP-режима, команды
 # `call` и `ui`: общие для серверов filipov-dev.
-mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.3.0" }
-play-console-api = { version = "0.4.0", path = "../play-console-api" }
-play-console-mcp-core = { version = "0.4.0", path = "../play-console-mcp-core" }
+mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.3.1" }
+play-console-api = { version = "0.4.1", path = "../play-console-api" }
+play-console-mcp-core = { version = "0.4.1", path = "../play-console-mcp-core" }
 rmcp = { version = "3.8.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

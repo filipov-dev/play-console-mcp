@@ -14,6 +14,7 @@ use anyhow::anyhow;
 use clap::Args;
 use mcp_kit::approval;
 use mcp_kit::call::Session;
+use mcp_kit::exe::registration_path;
 use mcp_kit::registrations::{self, Registration, ServerIdentity};
 use mcp_kit::removed;
 use mcp_kit::settings::{ProfileConfig, SettingsSpec, ToolsetChoice};
@@ -27,9 +28,10 @@ use serde_json::{Value, json};
 use crate::cli::serve::{Preview, ServeSettings, Setup};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
 use crate::clients::{
-    EXE_STEM, RegisterOptions, Registration as Outcome, Scope, ServerSpec, codex, shell_join,
+    EXE_STEM, IDENTITY, RegisterOptions, Registration as Outcome, Scope, ServerSpec, codex,
+    shell_join, validate_new_server_name,
 };
-use crate::profiles::{DEFAULT_PROFILE, PROFILE_ENV, ProfileKind, ProfileRepo, ProfileSettings};
+use crate::profiles::{PROFILE_ENV, ProfileKind, ProfileRepo, ProfileSettings};
 use crate::ui::CaptureUi;
 
 /// Сколько пакетов профиля проверяет `ui`: на каждый — несколько запросов к API.
@@ -61,7 +63,7 @@ pub async fn run(_args: UiArgs) -> anyhow::Result<()> {
     let adapter = PlayAdapter {
         repo: ProfileRepo::open_default()?,
         keys: &KeyringStore,
-        exe: std::env::current_exe()
+        exe: registration_path()
             .map_err(|err| anyhow!("cannot determine the path of play-console-mcp: {err}"))?,
         codex_home: codex::default_codex_home().ok(),
     };
@@ -170,11 +172,7 @@ impl ServiceAdapter for PlayAdapter<'_> {
     }
 
     fn identity(&self) -> ServerIdentity<'_> {
-        ServerIdentity {
-            exe_stem: EXE_STEM,
-            default_profile: DEFAULT_PROFILE,
-            profile_env: PROFILE_ENV,
-        }
+        IDENTITY
     }
 
     fn load_profiles(&self) -> Result<Vec<ProfileView>, String> {
@@ -410,6 +408,13 @@ fn reregister(
                 registrations::Scope::User => Scope::User,
                 registrations::Scope::Project(dir) if Some(dir.as_path()) == cwd => Scope::Project,
                 registrations::Scope::Local(dir) if Some(dir.as_path()) == cwd => Scope::Local,
+                // `connect` такое имя не примет.
+                other if validate_new_server_name(name).is_err() => {
+                    return Err(format!(
+                        "`{name}` is registered for {other}; change its command by hand to `{}`",
+                        spec.display()
+                    ));
+                }
                 other => {
                     let scope = match other {
                         registrations::Scope::Local(_) => Scope::Local,
@@ -429,7 +434,12 @@ fn reregister(
                 force: false,
                 dry_run: false,
             };
-            claude::register(runner, &mut ui, scope, &spec, options)
+            // Запись уже такая: удалять и добавлять её заново незачем.
+            if registration.command == exe && registration.args == spec.args {
+                Ok(Outcome::UpToDate)
+            } else {
+                claude::register(runner, &mut ui, scope, &spec, options)
+            }
         }
         registrations::Client::Codex => {
             let home = codex_home.ok_or("cannot determine $CODEX_HOME")?;
@@ -695,6 +705,64 @@ mod tests {
             )
         );
         assert!(runner.calls.is_empty());
+    }
+
+    #[test]
+    fn long_names_of_existing_entries_are_kept() {
+        let name = "gplay-production-account";
+        assert!(validate_new_server_name(name).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |args: &str| {
+            format!("[mcp_servers.{name}]\ncommand = {TEST_EXE:?}\nargs = [\"serve\", {args}]\n")
+        };
+        let config = codex::config_path(dir.path());
+        std::fs::write(&config, entry("\"--allow-write\"")).unwrap();
+        let mut runner = FakeRunner::default();
+        let exe = Path::new(TEST_EXE);
+        let mut reg = registration(registrations::Client::Codex, registrations::Scope::User);
+        reg.name = name.into();
+        reregister(&mut runner, &reg, exe, Some(dir.path()), None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            entry("\"--profile\", \"work\"")
+        );
+        assert!(runner.calls.is_empty());
+
+        reg.client = registrations::Client::ClaudeCode;
+        reregister(&mut runner, &reg, exe, None, None).unwrap();
+        assert_eq!(runner.calls.len(), 1);
+        assert!(runner.calls[0].contains(&name.to_owned()));
+
+        // Команду `connect` с таким именем не предлагаем: она его не примет.
+        reg.scope = registrations::Scope::Project(dir.path().into());
+        let err = reregister(&mut runner, &reg, exe, None, None).unwrap_err();
+        assert!(err.contains("by hand to"), "{err}");
+        assert!(!err.contains("connect"), "{err}");
+
+        // Остальные проверки имени действуют: оно уходит в аргументы `claude`.
+        reg.scope = registrations::Scope::User;
+        reg.name = "--scope".into();
+        let err = reregister(&mut runner, &reg, exe, None, None).unwrap_err();
+        assert!(err.contains("invalid server name"), "{err}");
+        assert_eq!(runner.calls.len(), 1);
+    }
+
+    #[test]
+    fn same_claude_code_command_is_not_registered_again() {
+        let mut reg = registration(
+            registrations::Client::ClaudeCode,
+            registrations::Scope::User,
+        );
+        reg.args = reg.repaired_args();
+        let mut runner = FakeRunner::default();
+        let message = reregister(&mut runner, &reg, Path::new(TEST_EXE), None, None).unwrap();
+        assert!(message.contains("Claude Code now runs"), "{message}");
+        assert!(runner.calls.is_empty());
+
+        // Другой путь (например, внутри `Cellar`) — повод зарегистрировать заново.
+        reg.command = "/old/play-console-mcp".into();
+        reregister(&mut runner, &reg, Path::new(TEST_EXE), None, None).unwrap();
+        assert_eq!(runner.calls.len(), 1);
     }
 
     #[test]
