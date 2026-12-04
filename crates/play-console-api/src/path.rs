@@ -32,8 +32,10 @@ const MAX_DECODE_ROUNDS: usize = 3;
 ///
 /// Требования:
 /// - начинается с `/`, но не с `//`, поэтому не может быть схемой или хостом;
-/// - содержит только символы `pchar` из RFC 3986 и `/`: `?`, `#`, `\`, пробелы,
-///   управляющие и не-ASCII символы отклоняются (query передаётся отдельно);
+/// - содержит только символы `pchar` из RFC 3986 без `;` и `/`: `?`, `#`, `\`, `;`, пробелы,
+///   управляющие и не-ASCII символы отклоняются (query передаётся отдельно; `;` серверы
+///   считают началом параметров сегмента и отрезают, поэтому путь с ним может попасть не на
+///   ту операцию, по которой проверен уровень доступа: `…/tokens/t:acknowledge;`);
 /// - `%` всегда образует корректную тройку `%XX`;
 /// - нет пустых сегментов (`//`) кроме завершающего `/`;
 /// - ни один сегмент ни в исходном, ни в раскодированном виде не равен `.` или `..`,
@@ -54,6 +56,12 @@ pub fn validate_relative_path(path: &str) -> Result<(), ApiError> {
     }
     if path.starts_with("//") {
         return invalid("the path must not start with `//`");
+    }
+    if path.contains(';') {
+        return invalid(
+            "`;` is not allowed in the path: the API may cut a path segment at `;`, so the \
+             request could reach another operation",
+        );
     }
     if let Some(c) = path.chars().find(|c| !is_allowed_char(*c)) {
         return Err(ApiError::InvalidPath(format!(
@@ -159,7 +167,7 @@ where
     Ok(out)
 }
 
-/// `pchar` из RFC 3986 плюс разделитель `/`; `%` проверяется отдельно.
+/// `pchar` из RFC 3986 без `;` плюс разделитель `/`; `%` проверяется отдельно.
 fn is_allowed_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -176,7 +184,6 @@ fn is_allowed_char(c: char) -> bool {
                 | '*'
                 | '+'
                 | ','
-                | ';'
                 | '='
                 | ':'
                 | '@'
@@ -235,6 +242,55 @@ fn segment_is_safe(segment: &str) -> bool {
     }
     // Слишком глубокое вложенное кодирование — подозрительно, отклоняем.
     false
+}
+
+/// Сегмент пути и его percent-раскодированные варианты: исходный текст и результат каждого
+/// раунда декодирования, пока он меняется (не больше [`MAX_DECODE_ROUNDS`] раундов).
+pub fn decoded_variants(segment: &str) -> Vec<String> {
+    let mut variants = vec![segment.to_string()];
+    for _ in 0..MAX_DECODE_ROUNDS {
+        let Some(last) = variants.last() else { break };
+        if !last.contains('%') {
+            break;
+        }
+        let decoded = percent_decode_str(last).decode_utf8_lossy().into_owned();
+        if decoded == *last {
+            break;
+        }
+        variants.push(decoded);
+    }
+    variants
+}
+
+/// Сегменты пути так, как их может увидеть маршрутизатор API после своей нормализации:
+/// сегменты полностью раскодированы, закодированные `/` и `\` делят путь заново, пустые
+/// сегменты выброшены, а каждый сегмент приведён [`normalize_segment`].
+///
+/// Нужна, чтобы уровень доступа нельзя было понизить записью пути, которую API приведёт к
+/// пути другой операции: `e1:commit%3B`, `e1:commit%20`, `edits%2Fe1:commit`.
+pub fn normalized_segments(path: &str) -> Vec<String> {
+    let path = path.trim_start_matches('/');
+    let mut joined = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            joined.push('/');
+        }
+        let variants = decoded_variants(segment);
+        joined.push_str(variants.last().map_or(segment, String::as_str));
+    }
+    joined
+        .split(['/', '\\'])
+        .map(normalize_segment)
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// Сегмент без параметров после `;`, пробельных символов и завершающих точек, в нижнем
+/// регистре: так его могут привести серверы API (параметры сегмента, `trim`, суффикс).
+pub fn normalize_segment(segment: &str) -> String {
+    let head = segment.split(';').next().unwrap_or_default();
+    let compact: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.trim_end_matches('.').to_lowercase()
 }
 
 /// Укорачивает путь для текста ошибки, чтобы не раздувать ответ MCP.
@@ -311,6 +367,10 @@ mod tests {
             "/v1/apps/{id}",
             "/v1/apps/кириллица",
             "/v1/apps/x\u{0}",
+            // `;` серверы считают началом параметров сегмента.
+            "/androidpublisher/v3/applications/a/purchases/products/p/tokens/t:acknowledge;",
+            "/androidpublisher/v3/applications/a/edits/e1:commit;",
+            "/v1/apps;x=1/y",
         ] {
             assert!(
                 matches!(validate_relative_path(path), Err(ApiError::InvalidPath(_))),
@@ -376,6 +436,53 @@ mod tests {
                 matches!(result, Err(ApiError::InvalidPath(_))),
                 "{bad:?} must be rejected: {result:?}"
             );
+        }
+    }
+
+    #[test]
+    fn render_encodes_semicolon() {
+        // `;` в значении кодируется и не ломает проверку пути, в том числе в `{+name}`.
+        let p = params(&[("id", "a;b"), ("name", "apps/x;y")]);
+        assert_eq!(
+            render_path("/v1/apps/{id}:commit", |n| p.get(n).cloned()).unwrap(),
+            "/v1/apps/a%3Bb:commit"
+        );
+        assert_eq!(
+            render_path("/v1beta1/{+name}", |n| p.get(n).cloned()).unwrap(),
+            "/v1beta1/apps/x%3By"
+        );
+    }
+
+    #[test]
+    fn decodes_variants_up_to_three_rounds() {
+        assert_eq!(decoded_variants("edits"), ["edits"]);
+        assert_eq!(
+            decoded_variants("androidpublishe%2572"),
+            [
+                "androidpublishe%2572",
+                "androidpublishe%72",
+                "androidpublisher"
+            ]
+        );
+        assert_eq!(decoded_variants("a%252525").len(), 4);
+    }
+
+    #[test]
+    fn normalizes_segments_like_the_api_server() {
+        for (path, expected) in [
+            ("/v1/edits/e1:commit", vec!["v1", "edits", "e1:commit"]),
+            ("/v1/edits/e1:commit%3B", vec!["v1", "edits", "e1:commit"]),
+            (
+                "/v1/edits/e1:commit%253Bx=1/",
+                vec!["v1", "edits", "e1:commit"],
+            ),
+            ("/androidpublishe%2572/v3", vec!["androidpublisher", "v3"]),
+            ("/v1/edits/e1:commit%20", vec!["v1", "edits", "e1:commit"]),
+            ("/v1/ed%09its./e1", vec!["v1", "edits", "e1"]),
+            ("/v1/edits%2Fe1:commit", vec!["v1", "edits", "e1:commit"]),
+            ("/v1/edits%255Ce1", vec!["v1", "edits", "e1"]),
+        ] {
+            assert_eq!(normalized_segments(path), expected, "{path}");
         }
     }
 

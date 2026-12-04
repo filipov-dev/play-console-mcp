@@ -290,7 +290,7 @@ pub fn prepare(
     check_query(&request.query)?;
 
     // Уровень доступа — по операции, которой соответствует путь.
-    let route = route(service, method, &request.path);
+    let route = route(service, method, &request.path).map_err(ToolError::new)?;
     if !max_access.allows(route.access) {
         return Err(ToolError::new(format!(
             "`{} {}` {} data in Google Play and needs {} access, but the server runs with {} \
@@ -644,6 +644,37 @@ mod tests {
                 .contains("belongs to service `androidpublisher`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn path_normalization_does_not_lower_the_access_level() {
+        // Подтверждение покупки и публикация edit — уровень удаления; запись пути, которую
+        // API приведёт к ним, не проходит по уровню записи.
+        let token = "/androidpublisher/v3/applications/a/purchases/products/p/tokens/t";
+        let edit = "/androidpublisher/v3/applications/a/edits/e1";
+        for path in [
+            format!("{token}:acknowledge;"),
+            format!("{token}:acknowledge;x=1"),
+            format!("{token}:acknowledge%3B"),
+            format!("{token}:acknowledge%20"),
+            format!("{edit}:commit;"),
+            format!("{edit}:commit%253B"),
+            format!("{edit}:commit.json"),
+            "/androidpublishe%2572/v3/applications/a/edits/e1:commit".to_owned(),
+        ] {
+            let result = prepare_with(
+                json!({"method": "POST", "path": path, "body": {}}),
+                AccessLevel::Write,
+            );
+            assert!(result.is_err(), "{path}");
+        }
+        // Неизвестный путь с подозрительным сегментом отклоняется при любом уровне.
+        let err = prepare_with(
+            json!({"method": "POST", "path": "/games/v1management/unknownThings%20", "body": {}}),
+            AccessLevel::Destructive,
+        )
+        .unwrap_err();
+        assert!(err.message().contains("cannot be checked"), "{err}");
     }
 
     #[test]
