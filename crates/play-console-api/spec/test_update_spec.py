@@ -266,7 +266,9 @@ class OverlayTest(unittest.TestCase):
         apis, toolsets = us.load_overlay()
         self.assertTrue(apis)
         for api in apis:
-            self.assertEqual(set(api), {"slug", "version", "file"})
+            self.assertLessEqual(set(api), {"slug", "version", "file", "manual"})
+            self.assertTrue({"slug", "version", "file"} <= set(api), api)
+            self.assertIsInstance(api.get("manual", False), bool, api)
             self.assertTrue((us.SPEC_DIR / api["file"]).exists(), api["file"])
         self.assertIn("apps", toolsets.values())
 

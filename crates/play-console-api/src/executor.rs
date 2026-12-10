@@ -66,6 +66,10 @@ pub const PLAYCUSTOMAPP: &str = "playcustomapp";
 /// Сервис Firebase App Distribution API (тестовые сборки мимо Google Play). Его токены —
 /// с областью `cloud-platform`, отдельным источником ([`ClientConfig::service_tokens`]).
 pub const FIREBASE_APP_DISTRIBUTION: &str = "firebaseappdistribution";
+/// Сервис Android Developer Console API (проверка разработчика Android для приложений вне
+/// Play). Принимает только user-delegated OAuth ([`crate::oauth::USER_OAUTH_ONLY`] и
+/// [`crate::oauth::SERVICE_SCOPES`]): токены сервисного аккаунта Google отклоняет.
+pub const ANDROID_DEVELOPER_CONSOLE: &str = "androiddeveloperconsole";
 /// Облачное хранилище (JSON API): отчёты Play Console в бакете `pubsite_prod_…`.
 pub const STORAGE: &str = "storage";
 

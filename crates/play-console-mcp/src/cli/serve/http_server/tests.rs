@@ -7,8 +7,11 @@ use std::path::Path;
 use mcp_kit::approval::testing::MemoryStore as Approvals;
 use mcp_kit::{AccessLevel as Level, ProfileAccess};
 use play_console_api::auth::MemoryStore;
-use play_console_api::executor::{FIREBASE_APP_DISTRIBUTION, ServiceHosts};
-use play_console_api::oauth::{SCOPES, StaticToken};
+use play_console_api::executor::{
+    ANDROID_DEVELOPER_CONSOLE, FIREBASE_APP_DISTRIBUTION, ServiceHosts,
+};
+use play_console_api::oauth::{SCOPE_ANDROID_DEVELOPER_CONSOLE, SCOPES, StaticToken};
+use play_console_api::user_oauth::UserFetcher;
 use play_console_api::{CachedTokens, ServiceAccountFetcher};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -914,4 +917,181 @@ fn example_config_is_valid() {
         Some(Path::new("/run/secrets/play-console-key"))
     );
     assert_eq!(file.tokens.clients().count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Android Developer Console (dev-verification): вход только через OAuth-клиент.
+// ---------------------------------------------------------------------------
+
+/// Токен Google, который выпускает подменённый `/token` по refresh token входа
+/// через OAuth-клиент (источник токенов Android Developer Console).
+const SERVER_VERIFICATION_TOKEN: &str = "ya29.http-verification-token-0123456789";
+
+/// Сервер с доступом `destructive` и набором `dev-verification`. Токен Google Play —
+/// по ключу сервера; токен Android Developer Console — по входу через OAuth-клиент с
+/// областью `androiddeveloperconsole` (обмен refresh token — на `api`).
+async fn start_verification(api: &MockServer, extra: &str) -> TestServer {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_file(dir.path());
+    let verifier = token(
+        "verifier",
+        "access = \"destructive\"\ntoolsets = [\"dev-verification\"]",
+    );
+    let mut setup = load(&format!(
+        "access = \"destructive\"\n{key}{extra}\n{verifier}"
+    ))
+    .unwrap();
+    setup.base.config.services = ServiceHosts::all_at(&api.uri()).unwrap();
+    setup.base.config.retry.max_retries = 0;
+    let fetcher = ServiceAccountFetcher::new(generated_key("test-project"), SCOPES)
+        .unwrap()
+        .with_token_url(&format!("{}/token", api.uri()))
+        .unwrap();
+    setup.base.config.tokens = Some(Arc::new(CachedTokens::new(fetcher)));
+    // Источник Android Developer Console — вход через OAuth-клиент пользователя.
+    let endpoints = crate::credentials::TokenEndpoints {
+        token_url: Some(format!("{}/token", api.uri())),
+        ..crate::credentials::TokenEndpoints::default()
+    };
+    let user = UserFetcher::new(
+        user_credential(&[SCOPE_ANDROID_DEVELOPER_CONSOLE]),
+        &endpoints.oauth().unwrap(),
+    )
+    .unwrap();
+    let source = setup
+        .base
+        .config
+        .service_tokens
+        .get_mut(ANDROID_DEVELOPER_CONSOLE)
+        .expect("источник токенов Android Developer Console");
+    *source = Arc::new(CachedTokens::new(user));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut options = setup.http.clone();
+    options.allowed_hosts = allowed_hosts(addr, &[]);
+    let clients = setup.clients().unwrap();
+    let cancel = CancellationToken::new();
+    let app = router(clients, &options, cancel.clone());
+    let shutdown = cancel.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
+            .await;
+    });
+    TestServer {
+        base: format!("http://{addr}"),
+        http: reqwest::Client::new(),
+        cancel,
+    }
+}
+
+/// С ключом сервисного аккаунта инструменты набора отвечают подсказкой о входе, а
+/// запрос в Google не уходит: Google такие токены там отклоняет.
+#[tokio::test]
+async fn dev_verification_refuses_service_account_credentials_without_a_request() {
+    let api = MockServer::start().await;
+    let server = start(&api, "toolsets = [\"apps\", \"dev-verification\"]").await;
+    let result = server
+        .rpc("reader", &call("list_developer_accounts", json!({})))
+        .await;
+    let text = result.to_string();
+    assert_eq!(result["result"]["isError"], json!(true), "{text}");
+    assert!(
+        text.contains("only the sign-in of your Google account"),
+        "{text}"
+    );
+    assert!(text.contains("--oauth-scope"), "{text}");
+    let requests = api.received_requests().await.unwrap_or_default();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.url.path().starts_with("/v1/developerAccounts")),
+        "{text}"
+    );
+}
+
+/// Со входом через OAuth-клиент: список кабинетов читается токеном входа, snippet-APK
+/// для проверки ключа уходит на путь `:verify`.
+#[tokio::test]
+async fn dev_verification_uses_the_user_oauth_source_and_uploads_the_snippet() {
+    let api = MockServer::start().await;
+    let files = tempfile::tempdir().unwrap();
+    let server = start_verification(&api, &format!("allow_path = [{:?}]", files.path())).await;
+
+    // Обмен refresh token на access token (вход через OAuth-клиент).
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": SERVER_VERIFICATION_TOKEN,
+            "expires_in": 3599,
+            "token_type": "Bearer"
+        })))
+        .mount(&api)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/developerAccounts"))
+        .and(header(
+            "authorization",
+            format!("Bearer {SERVER_VERIFICATION_TOKEN}").as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "developerAccounts": [
+                {"name": "developerAccounts/123", "displayName": "Filipov Dev",
+                 "verificationState": "VERIFIED"}
+            ]
+        })))
+        .expect(1)
+        .mount(&api)
+        .await;
+    let result = server
+        .rpc("verifier", &call("list_developer_accounts", json!({})))
+        .await;
+    let text = result.to_string();
+    assert_eq!(result["result"]["isError"], json!(false), "{text}");
+    assert!(text.contains("VERIFIED"), "{text}");
+    assert!(!text.contains("test-refresh-token"), "{text}");
+
+    // Проверка ключа: snippet-APK из allow_path уходит на `:verify` с токеном входа.
+    let snippet = files.path().join("snippet.apk");
+    std::fs::write(&snippet, b"PK snippet apk with adi-registration.properties").unwrap();
+    let fingerprint = "ab".repeat(32);
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/upload/v1/developerAccounts/123/androidPackages/dev.filipov.games.piubul.duo/\
+             keys/{fingerprint}:verify"
+        )))
+        .and(header(
+            "authorization",
+            format!("Bearer {SERVER_VERIFICATION_TOKEN}").as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": format!(
+                "developerAccounts/123/androidPackages/dev.filipov.games.piubul.duo/\
+                 keys/{fingerprint}"
+            ),
+            "certificateFingerprintSha256": fingerprint,
+            "state": "IN_REVIEW"
+        })))
+        .expect(1)
+        .mount(&api)
+        .await;
+    let result = server
+        .rpc(
+            "verifier",
+            &call(
+                "verify_android_package_key_ownership",
+                json!({
+                    "developerAccount": "123",
+                    "androidPackage": "dev.filipov.games.piubul.duo",
+                    "certificateFingerprintSha256": fingerprint,
+                    "file": snippet.display().to_string(),
+                }),
+            ),
+        )
+        .await;
+    let text = result.to_string();
+    assert_eq!(result["result"]["isError"], json!(false), "{text}");
+    assert!(text.contains("IN_REVIEW"), "{text}");
+    assert!(!text.contains("ya29."), "{text}");
 }

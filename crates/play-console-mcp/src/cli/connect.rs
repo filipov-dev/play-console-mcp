@@ -234,6 +234,8 @@ pub async fn connect<V: KeyVerifier>(
         }
     };
 
+    let mut verification_note_needed =
+        dev_verification_enabled(&settings) && settings.kind != ProfileKind::Oauth;
     let new_key_file = if args.dry_run {
         dry_run_key(env, args, profile, &settings).await?;
         env.ui.say(&format!(
@@ -250,6 +252,8 @@ pub async fn connect<V: KeyVerifier>(
         let new_key_file = profile_key(env, args, profile, &mut settings).await?;
         let gcloud = settings.kind == ProfileKind::Gcloud;
         settings.client = Some(client.name().to_owned());
+        verification_note_needed =
+            dev_verification_enabled(&settings) && settings.kind != ProfileKind::Oauth;
         env.repo.upsert(profile, settings)?;
         env.ui.say(&format!(
             "Profile `{profile}` saved to {}.",
@@ -296,6 +300,15 @@ pub async fn connect<V: KeyVerifier>(
         "The access (read-only for a new profile), directories, toolsets and the other settings \
          of profile `{profile}` are changed with `play-console-mcp ui`."
     ));
+    if verification_note_needed {
+        env.ui.say(&format!(
+            "Note: the `dev-verification` toolset works only with the sign-in of your Google \
+             account through an OAuth client (Google rejects service account and gcloud tokens \
+             there): play-console-mcp auth login --profile {profile} --oauth-client \
+             <client_secret.json> --oauth-scope {}",
+            play_console_api::oauth::SCOPE_ANDROID_DEVELOPER_CONSOLE
+        ));
+    }
     if args.dry_run {
         env.ui.say(
             "Dry run: nothing was changed (keychain, profiles and client config). Re-run \
@@ -308,6 +321,17 @@ pub async fn connect<V: KeyVerifier>(
         offer_to_delete_key_file(env.ui, &file);
     }
     Ok(())
+}
+
+/// Включён ли в настройках профиля набор `dev-verification`.
+fn dev_verification_enabled(settings: &ProfileSettings) -> bool {
+    play_console_mcp_core::toolsets::normalize_toolsets(&settings.toolsets)
+        .map(|slugs| {
+            slugs
+                .iter()
+                .any(|slug| slug == play_console_mcp_core::toolsets::DEV_VERIFICATION_TOOLSET)
+        })
+        .unwrap_or(false)
 }
 
 /// Сохранённый ключ профиля: `None`, если его нет или значение испорчено.

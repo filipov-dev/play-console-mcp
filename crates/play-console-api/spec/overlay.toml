@@ -47,6 +47,20 @@ slug = "firebaseappdistribution"
 version = "v1"
 file = "firebaseappdistribution.v1.json"
 
+# Android Developer Console: проверка разработчика Android для приложений вне Play
+# (регистрация package names и ключей подписи). Discovery-документ Google не отдаёт
+# без ключа (403), поэтому снимок составлен вручную по справочнику API
+# (https://developer.android.com/developer-verification/reference/developer-console-api)
+# и `manual = true`: `spec/update_spec.py` его не скачивает и не перезаписывает,
+# а SHA-256 рядом гарантирует, что файл правится осознанно.
+# Токены этого сервиса выпускает отдельный источник: API принимает только
+# user-delegated OAuth с областью androiddeveloperconsole (см. oauth::USER_OAUTH_ONLY).
+[[apis]]
+slug = "androiddeveloperconsole"
+version = "v1"
+file = "androiddeveloperconsole.v1.json"
+manual = true
+
 # ---------------------------------------------------------------------------
 # Наборы инструментов в порядке вывода. Каждый ресурс discovery с методами
 # входит ровно в один набор; вложенные ресурсы перечисляются отдельно. Набор без ресурсов
@@ -204,6 +218,15 @@ resources = [
     "firebaseappdistribution.media",
 ]
 
+[[toolsets]]
+slug = "dev-verification"
+description = "Android developer verification for apps distributed outside Google Play (Android Developer Console): register package names and app signing keys, prove key ownership with a signed snippet APK, check registration and verification status. The API accepts only a user OAuth sign-in with the androiddeveloperconsole scope: service accounts are rejected by Google."
+resources = [
+    "androiddeveloperconsole.developerAccounts",
+    "androiddeveloperconsole.developerAccounts.androidPackages",
+    "androiddeveloperconsole.developerAccounts.androidPackages.keys",
+]
+
 # ---------------------------------------------------------------------------
 # Имена инструментов: «глагол_ресурс».
 #
@@ -304,6 +327,7 @@ get = "get_{singular}_metric_set"
 "gamesConfiguration.achievementConfigurations" = ["achievement_config", "achievement_configs"]
 "gamesConfiguration.leaderboardConfigurations" = ["leaderboard_config", "leaderboard_configs"]
 "gamesManagement.scores" = ["leaderboard_score", "leaderboard_scores"]
+"androiddeveloperconsole.developerAccounts.androidPackages" = ["android_package", "android_packages"]
 "firebaseappdistribution.media" = "firebase_release_binary"
 "firebaseappdistribution.projects" = ""
 "firebaseappdistribution.projects.apps" = ["firebase_app", "firebase_apps"]
@@ -314,6 +338,9 @@ get = "get_{singular}_metric_set"
 "firebaseappdistribution.projects.testers" = ["firebase_tester", "firebase_testers"]
 
 [naming.overrides]
+"androiddeveloperconsole.developerAccounts.androidPackages.getRegistrationPolicy" = "get_android_package_registration_policy"
+"androiddeveloperconsole.developerAccounts.androidPackages.keys.justifyRegistration" = "justify_android_package_key_registration"
+"androiddeveloperconsole.developerAccounts.androidPackages.keys.verify" = "verify_android_package_key_ownership"
 "androidpublisher.applications.dataSafety" = "update_data_safety"
 "androidpublisher.appsigning.enrollApp" = "enroll_app_signing"
 "androidpublisher.appsigning.rotateAppSigningKey" = "rotate_app_signing_key"
@@ -502,6 +529,26 @@ methods = [
 level = "destructive"
 reason = "emails the testers: new testers get an invitation, existing testers get a new release email."
 methods = ["firebaseappdistribution.projects.apps.releases.distribute"]
+
+[[access]]
+level = "destructive"
+reason = "registers the package name for Android developer verification; registrations are not deleted through the API and go through Google review."
+methods = ["androiddeveloperconsole.developerAccounts.androidPackages.create"]
+
+[[access]]
+level = "destructive"
+reason = "registers the signing key under the package name; registrations are not deleted through the API and go through Google review."
+methods = ["androiddeveloperconsole.developerAccounts.androidPackages.keys.create"]
+
+[[access]]
+level = "destructive"
+reason = "proves key ownership and submits the key registration for Google review."
+methods = ["androiddeveloperconsole.developerAccounts.androidPackages.keys.verify"]
+
+[[access]]
+level = "destructive"
+reason = "submits the justification and the key registration for Google review."
+methods = ["androiddeveloperconsole.developerAccounts.androidPackages.keys.justifyRegistration"]
 
 [[access]]
 level = "destructive"

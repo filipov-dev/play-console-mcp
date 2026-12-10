@@ -18,13 +18,18 @@
 //! Сервисы с областями вне общих ([`SERVICE_SCOPES`]: Firebase App Distribution —
 //! `cloud-platform`) получают свой источник по тем же учётным данным
 //! ([`service_token_sources`]), чтобы общий токен API Google Play этих областей не имел.
+//! Сервисы, которые принимают только вход пользователя ([`USER_OAUTH_ONLY`]:
+//! Android Developer Console), с ключом сервисного аккаунта и gcloud источника не
+//! получают вовсе — Google такие токены отклоняет.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use play_console_api::gcloud::{GCLOUD_PROGRAM, GcloudFetcher, project_of_service_account};
-use play_console_api::oauth::{SERVICE_SCOPES, TokenError, TokenSource, UnavailableTokens};
+use play_console_api::oauth::{
+    SERVICE_SCOPES, TokenError, TokenSource, USER_OAUTH_ONLY, UnavailableTokens,
+};
 use play_console_api::user_oauth::{Endpoints, UserCredential, UserFetcher};
 use play_console_api::{CachedTokens, ServiceAccountFetcher, ServiceAccountKey};
 
@@ -168,18 +173,73 @@ pub fn service_token_sources_with(
     SERVICE_SCOPES
         .iter()
         .map(|(service, scopes)| {
-            let source = token_source_with(credentials, scopes, endpoints).unwrap_or_else(
-                |err| -> Arc<dyn TokenSource> {
+            let source =
+                if user_oauth_only(service) && !matches!(credentials, Credentials::OAuth(_)) {
+                    // Сервис принимает только вход через OAuth-клиент пользователя: токены
+                    // сервисного аккаунта и gcloud impersonation Google отклоняет, так что
+                    // источник не строится — агент получит подсказку при вызове инструмента.
                     tracing::debug!(
                         service,
-                        "токены сервиса недоступны с учётными данными профиля"
+                        "сервис принимает только вход через OAuth-клиент пользователя"
                     );
-                    Arc::new(UnavailableTokens::new(err))
-                },
-            );
+                    Arc::new(UnavailableTokens::new(TokenError::Config(
+                        oauth_only_error(service, scopes),
+                    ))) as Arc<dyn TokenSource>
+                } else {
+                    token_source_with(credentials, scopes, endpoints).unwrap_or_else(
+                        |err| -> Arc<dyn TokenSource> {
+                            tracing::debug!(
+                                service,
+                                "токены сервиса недоступны с учётными данными профиля"
+                            );
+                            Arc::new(UnavailableTokens::new(err))
+                        },
+                    )
+                };
             ((*service).to_owned(), source)
         })
         .collect()
+}
+
+/// Принимает ли сервис только вход через OAuth-клиент пользователя.
+fn user_oauth_only(service: &str) -> bool {
+    USER_OAUTH_ONLY.contains(&service)
+}
+
+/// Подсказка для сервиса, который работает только с OAuth-входом пользователя.
+fn oauth_only_error(service: &str, scopes: &[&str]) -> String {
+    let flags: String = scopes
+        .iter()
+        .map(|scope| format!(" --oauth-scope {scope}"))
+        .collect();
+    format!(
+        "this service (`{service}`) accepts only the sign-in of your Google account through an \
+         OAuth client: Google rejects service account and gcloud tokens here. Sign in: \
+         play-console-mcp auth login --profile <profile> --oauth-client <client_secret.json>{flags}"
+    )
+}
+
+/// Предупреждение при запуске: включён набор, который работает только со входом через
+/// OAuth-клиент пользователя (`dev-verification`), а учётные данные профиля — ключ
+/// сервисного аккаунта или gcloud. Сервер запускается, остальные API работают,
+/// инструменты набора вернут подсказку при вызове.
+pub fn warn_toolset_credentials(toolsets: Option<&[String]>, credentials: &Credentials) {
+    let selected = play_console_mcp_core::toolsets::effective_toolsets(toolsets);
+    if !selected
+        .iter()
+        .any(|slug| slug == play_console_mcp_core::toolsets::DEV_VERIFICATION_TOOLSET)
+        || matches!(credentials, Credentials::OAuth(_))
+    {
+        return;
+    }
+    tracing::warn!(
+        "toolset `dev-verification` is enabled, but it works only with the sign-in of your \
+         Google account through an OAuth client: Google rejects service account and gcloud \
+         tokens there. The server starts and the other APIs work; the tools of this toolset \
+         return the sign-in hint. Sign in: play-console-mcp auth login --profile <profile> \
+         --oauth-client <client_secret.json> --oauth-scope {}",
+        play_console_api::oauth::SCOPE_ANDROID_DEVELOPER_CONSOLE
+    );
 }
 
 /// Все ли запрошенные области выданы при входе через OAuth-клиент.
@@ -254,18 +314,33 @@ mod tests {
 
     #[tokio::test]
     async fn service_sources_have_their_own_scopes() {
-        use play_console_api::executor::FIREBASE_APP_DISTRIBUTION;
-        use play_console_api::oauth::SCOPE_CLOUD_PLATFORM;
+        use play_console_api::executor::{ANDROID_DEVELOPER_CONSOLE, FIREBASE_APP_DISTRIBUTION};
+        use play_console_api::oauth::{SCOPE_ANDROID_DEVELOPER_CONSOLE, SCOPE_CLOUD_PLATFORM};
 
+        // Ключ сервисного аккаунта: источник Firebase есть, Android Developer Console —
+        // нет (Google принимает там только вход пользователя).
         let key = Credentials::ServiceAccount(generated_key("test-project"));
         let sources = service_token_sources(&key);
         assert_eq!(
             sources.keys().map(String::as_str).collect::<Vec<_>>(),
-            [FIREBASE_APP_DISTRIBUTION]
+            [ANDROID_DEVELOPER_CONSOLE, FIREBASE_APP_DISTRIBUTION]
+        );
+        let err = sources[ANDROID_DEVELOPER_CONSOLE]
+            .token()
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("only the sign-in of your Google account"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("--oauth-scope {SCOPE_ANDROID_DEVELOPER_CONSOLE}")),
+            "{text}"
         );
 
-        // Вход через OAuth-клиент без области cloud-platform: источник есть, но выдаёт
-        // понятную ошибку без сети.
+        // Вход через OAuth-клиент без области cloud-platform: источник Firebase есть, но
+        // выдаёт понятную ошибку без сети.
         let oauth = Credentials::OAuth(crate::testing::user_credential(SCOPES));
         let sources = service_token_sources(&oauth);
         let err = sources[FIREBASE_APP_DISTRIBUTION]
@@ -278,11 +353,14 @@ mod tests {
             "{text}"
         );
 
+        // Вход с областями обоих отдельных сервисов: оба источника строятся.
         let mut granted = SCOPES.to_vec();
         granted.push(SCOPE_CLOUD_PLATFORM);
+        granted.push(SCOPE_ANDROID_DEVELOPER_CONSOLE);
         let oauth = Credentials::OAuth(crate::testing::user_credential(&granted));
         let sources = service_token_sources(&oauth);
         assert!(sources[FIREBASE_APP_DISTRIBUTION].known_tokens().is_empty());
+        assert!(sources[ANDROID_DEVELOPER_CONSOLE].known_tokens().is_empty());
         // Общий источник по-прежнему просит только области Google Play.
         token_source(&oauth, SCOPES).unwrap();
     }

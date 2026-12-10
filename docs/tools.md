@@ -1,8 +1,8 @@
 # MCP-инструменты
 
-Каждая операция API Google Play из встроенных снимков discovery-документов Google — отдельный MCP-инструмент: Google Play Developer API (`androidpublisher` v3), Play Developer Reporting API (`playdeveloperreporting` v1beta1), Play Games Services Configuration и Management, Play Custom App Publishing, Firebase App Distribution (`firebaseappdistribution` v1). Поверх операций есть двенадцать [составных инструментов](#составные-инструменты), которые выполняют многошаговые сценарии за один вызов, и восемь [промптов](#промпты). Всегда доступны `api_search` и `api_request`.
+Каждая операция API Google Play из встроенных снимков discovery-документов Google — отдельный MCP-инструмент: Google Play Developer API (`androidpublisher` v3), Play Developer Reporting API (`playdeveloperreporting` v1beta1), Play Games Services Configuration и Management, Play Custom App Publishing, Firebase App Distribution (`firebaseappdistribution` v1), Android Developer Console (`androiddeveloperconsole` v1, ручной снимок — Google не отдаёт discovery-документ без ключа). Поверх операций есть двенадцать [составных инструментов](#составные-инструменты), которые выполняют многошаговые сценарии за один вызов, и восемь [промптов](#промпты). Всегда доступны `api_search` и `api_request`.
 
-Какие инструменты видит агент, задают уровень доступа и наборы из [настроек профиля](cli.md#настройки) (в HTTP-режиме — из [файла настроек](http.md)). С уровнем чтения и четырьмя наборами по умолчанию — это 45 инструментов (включая `api_search` и `api_request`); с уровнем записи — 64, с уровнем удаления — 72. Со всеми наборами: 97, 152 и 226. С динамическими наборами (они включены у нового профиля) при запуске их пять. Посмотреть список для своего профиля: `play-console-mcp tools list`, а только число — `play-console-mcp auth status`.
+Какие инструменты видит агент, задают уровень доступа и наборы из [настроек профиля](cli.md#настройки) (в HTTP-режиме — из [файла настроек](http.md)). С уровнем чтения и четырьмя наборами по умолчанию — это 45 инструментов (включая `api_search` и `api_request`); с уровнем записи — 64, с уровнем удаления — 72. Со всеми наборами: 104, 159 и 237. С динамическими наборами (они включены у нового профиля) при запуске их пять. Посмотреть список для своего профиля: `play-console-mcp tools list`, а только число — `play-console-mcp auth status`.
 
 ## Уровни доступа
 
@@ -37,6 +37,7 @@
 | Сброс прогресса всех игроков (только черновые элементы) | `reset_draft_achievements`, `reset_all_draft_events`, `reset_draft_leaderboard_scores` и др. |
 | Firebase App Distribution: письма тестировщикам о релизе и приглашения новым | `distribute_firebase_release`; `testers` и `groups` у `firebase_release_upload` |
 | Firebase App Distribution: удаление тестировщиков из проекта и релизов вместе со сборками | `remove_firebase_testers`, `batch_delete_firebase_releases` |
+| Android Developer Console: регистрация package name или ключа подписи, доказательство владения ключом и обоснование (заявки уходят на проверку Google, удалить регистрацию через API нельзя) | `create_android_package`, `create_android_package_key`, `verify_android_package_key_ownership`, `justify_android_package_key_registration` |
 
 Исключения в обратную сторону:
 
@@ -66,7 +67,8 @@
 | `games` | 5 | 6 | 11 | | Play Games Services: конфигурации достижений и таблиц лидеров, сброс черновых достижений, событий и результатов, скрытые игроки. |
 | `app-stores` | 2 | 4 | 2 | | Зарегистрированные сторонние магазины приложений: размещённые приложения, их APK, изображения и декларации, статус публикации, последние просмотры и обновления в каталоге. |
 | `firebase-distribution` | 10 | 8 | 5 | | Firebase App Distribution — тестовые сборки мимо Google Play, в проекте Firebase: релизы, заметки к ним и рассылка тестировщикам и группам, тестировщики, группы, операции загрузки, отзывы тестировщиков, состояние связи AAB с Google Play; `firebase_release_upload`. |
-| **итого** | **95** | **55** | **74** | | |
+| `dev-verification` | 7 | 0 | 4 | | Проверка разработчика Android для приложений вне Play (Android Developer Console): кабинеты и состояние проверки, регистрация package names и ключей подписи, проверка владения ключом подписанным snippet-APK, обоснование регистрации, статус регистрации. Только вход через OAuth-клиент: токены сервисного аккаунта Google отклоняет. |
+| **итого** | **102** | **55** | **78** | | |
 
 Числа включают составные инструменты и инструменты загрузки и скачивания файлов и соответствуют выводу `play-console-mcp toolsets` для этой версии; при обновлении снимков они меняются. `api_search` и `api_request` не входят ни в один набор.
 

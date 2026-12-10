@@ -2396,7 +2396,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "play-console-api"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "play-console-mcp"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "play-console-mcp-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "futures",
  "jaq-core",

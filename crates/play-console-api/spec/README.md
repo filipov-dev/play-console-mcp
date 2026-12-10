@@ -12,10 +12,17 @@ MCP-инструменты операций генерируются при сб
   | `gamesManagement.v1management.json` | Play Games Services Management API |
   | `playcustomapp.v1.json` | Play Custom App Publishing API |
   | `firebaseappdistribution.v1.json` | Firebase App Distribution API |
+  | `androiddeveloperconsole.v1.json` | Android Developer Console API (ручной снимок, см. ниже) |
 
 - файла-дополнения `overlay.toml`: сервисы и файлы снимков, наборы инструментов и
   ресурсы discovery в них, правила имён инструментов, исключения из уровня доступа,
   устаревшие и исключённые методы.
+
+Ручной снимок: `androiddeveloperconsole.v1.json` составлен по справочнику API
+([developer-console-api](https://developer.android.com/developer-verification/reference/developer-console-api)) —
+Google не отдаёт discovery-документ этого сервиса без ключа (403). В `overlay.toml` у сервиса
+`manual = true`: `update_spec.py` его не скачивает и не перезаписывает; правки вносятся руками,
+SHA-256 рядом обновляется после правки (`shasum -a 256 <файл> > <файл>.sha256`).
 
 Сборка падает, если снимок изменён вручную (SHA-256 не совпадает), если у ресурса
 с методами нет набора, если дополнение ссылается на метод или ресурс, которого нет

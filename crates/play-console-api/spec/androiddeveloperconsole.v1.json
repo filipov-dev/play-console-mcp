@@ -1,0 +1,547 @@
+{
+  "auth": {
+    "oauth2": {
+      "scopes": {
+        "https://www.googleapis.com/auth/androiddeveloperconsole": {
+          "description": "Register Android package names and app signing keys in the Android Developer Console"
+        }
+      }
+    }
+  },
+  "baseUrl": "https://androiddeveloperconsole.googleapis.com/",
+  "batchPath": "batch",
+  "description": "The Android Developer Console API lets verified developers automate Android developer verification workflows: registering Android package names, registering app signing keys and proving their ownership. Authentication requires user-delegated OAuth 2.0 credentials of a Google account that has completed developer identity verification in the Android Developer Console; service accounts, workload identity federation and API keys are not supported.",
+  "discoveryVersion": "v1",
+  "documentationLink": "https://developer.android.com/developer-verification/reference/developer-console-api",
+  "id": "androiddeveloperconsole:v1",
+  "kind": "discovery#restDescription",
+  "name": "androiddeveloperconsole",
+  "ownerDomain": "google.com",
+  "ownerName": "Google",
+  "protocol": "rest",
+  "resources": {
+    "developerAccounts": {
+      "methods": {
+        "get": {
+          "description": "Retrieves metadata and the verification state of a developer account of the authenticated Google account.",
+          "flatPath": "v1/developerAccounts/{developerAccountsId}",
+          "httpMethod": "GET",
+          "id": "androiddeveloperconsole.developerAccounts.get",
+          "parameterOrder": ["developerAccount"],
+          "parameters": {
+            "developerAccount": {
+              "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+              "location": "path",
+              "required": true,
+              "type": "string"
+            }
+          },
+          "path": "v1/developerAccounts/{developerAccount}",
+          "response": {"$ref": "DeveloperAccount"},
+          "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+        },
+        "list": {
+          "description": "Lists all developer accounts accessible to the authenticated Google account. The response is not paginated.",
+          "flatPath": "v1/developerAccounts",
+          "httpMethod": "GET",
+          "id": "androiddeveloperconsole.developerAccounts.list",
+          "path": "v1/developerAccounts",
+          "response": {"$ref": "ListDeveloperAccountsResponse"},
+          "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+        }
+      },
+      "resources": {
+        "androidPackages": {
+          "methods": {
+            "create": {
+              "description": "Creates a new Android package resource in the DRAFT state to start registering a package name for Android developer verification. The package name must be a valid Java-style package name.",
+              "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages",
+              "httpMethod": "POST",
+              "id": "androiddeveloperconsole.developerAccounts.androidPackages.create",
+              "parameterOrder": ["developerAccount", "androidPackageId"],
+              "parameters": {
+                "androidPackageId": {
+                  "description": "The Android package name to register, for example `com.example.myapp`.",
+                  "location": "query",
+                  "required": true,
+                  "type": "string"
+                },
+                "developerAccount": {
+                  "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                  "location": "path",
+                  "required": true,
+                  "type": "string"
+                }
+              },
+              "path": "v1/developerAccounts/{developerAccount}/androidPackages",
+              "request": {"$ref": "AndroidPackage"},
+              "response": {"$ref": "AndroidPackage"},
+              "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+            },
+            "get": {
+              "description": "Retrieves the registration state of an Android package name.",
+              "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages/{androidPackagesId}",
+              "httpMethod": "GET",
+              "id": "androiddeveloperconsole.developerAccounts.androidPackages.get",
+              "parameterOrder": ["developerAccount", "androidPackage"],
+              "parameters": {
+                "androidPackage": {
+                  "description": "The Android package name, for example `com.example.myapp`.",
+                  "location": "path",
+                  "required": true,
+                  "type": "string"
+                },
+                "developerAccount": {
+                  "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                  "location": "path",
+                  "required": true,
+                  "type": "string"
+                }
+              },
+              "path": "v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}",
+              "response": {"$ref": "AndroidPackage"},
+              "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+            },
+            "getRegistrationPolicy": {
+              "description": "Retrieves the key selection strategy and the historical signing keys Google has observed for a package name. Check it before registering a key: the policy tells whether key ownership verification and a registration justification are required.",
+              "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages/{androidPackagesId}/registrationPolicy",
+              "httpMethod": "GET",
+              "id": "androiddeveloperconsole.developerAccounts.androidPackages.getRegistrationPolicy",
+              "parameterOrder": ["developerAccount", "androidPackage"],
+              "parameters": {
+                "androidPackage": {
+                  "description": "The Android package name, for example `com.example.myapp`.",
+                  "location": "path",
+                  "required": true,
+                  "type": "string"
+                },
+                "developerAccount": {
+                  "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                  "location": "path",
+                  "required": true,
+                  "type": "string"
+                }
+              },
+              "path": "v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/registrationPolicy",
+              "response": {"$ref": "AndroidPackageRegistrationPolicy"},
+              "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+            },
+            "list": {
+              "description": "Lists the package names registered or being registered under a developer account.",
+              "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages",
+              "httpMethod": "GET",
+              "id": "androiddeveloperconsole.developerAccounts.androidPackages.list",
+              "parameterOrder": ["developerAccount"],
+              "parameters": {
+                "developerAccount": {
+                  "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                  "location": "path",
+                  "required": true,
+                  "type": "string"
+                },
+                "pageSize": {
+                  "description": "The maximum number of packages to return. The service may return fewer than this value. The maximum is 1000.",
+                  "format": "int32",
+                  "location": "query",
+                  "type": "integer"
+                },
+                "pageToken": {
+                  "description": "A page token, received from a previous `list` call. Provide this to retrieve the subsequent page.",
+                  "location": "query",
+                  "type": "string"
+                }
+              },
+              "path": "v1/developerAccounts/{developerAccount}/androidPackages",
+              "response": {"$ref": "ListAndroidPackagesResponse"},
+              "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+            }
+          },
+          "resources": {
+            "keys": {
+              "methods": {
+                "create": {
+                  "description": "Registers a new app signing certificate SHA-256 fingerprint under a package name. The key is returned in the DRAFT state when proof of private key ownership is required (embed the returned `verificationToken` into `assets/adi-registration.properties` of a signed APK and upload it with `verify`), or directly in the IN_REVIEW state when ownership verification is skipped: for a package name that has never been seen on Android, or when the key is already verified for another package name under the same developer account.",
+                  "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages/{androidPackagesId}/keys",
+                  "httpMethod": "POST",
+                  "id": "androiddeveloperconsole.developerAccounts.androidPackages.keys.create",
+                  "parameterOrder": ["developerAccount", "androidPackage"],
+                  "parameters": {
+                    "androidPackage": {
+                      "description": "The Android package name, for example `com.example.myapp`.",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "developerAccount": {
+                      "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    }
+                  },
+                  "path": "v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/keys",
+                  "request": {"$ref": "AndroidPackageKey"},
+                  "response": {"$ref": "AndroidPackageKey"},
+                  "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+                },
+                "get": {
+                  "description": "Retrieves the verification and registration state of an app signing key of a package name.",
+                  "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages/{androidPackagesId}/keys/{keysId}",
+                  "httpMethod": "GET",
+                  "id": "androiddeveloperconsole.developerAccounts.androidPackages.keys.get",
+                  "parameterOrder": ["developerAccount", "androidPackage", "certificateFingerprintSha256"],
+                  "parameters": {
+                    "androidPackage": {
+                      "description": "The Android package name, for example `com.example.myapp`.",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "certificateFingerprintSha256": {
+                      "description": "The app signing certificate SHA-256 fingerprint: 64 hexadecimal characters, with or without colons; colons are normalized away. The identifier is lowercase hexadecimal without colons.",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "developerAccount": {
+                      "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    }
+                  },
+                  "path": "v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/keys/{certificateFingerprintSha256}",
+                  "response": {"$ref": "AndroidPackageKey"},
+                  "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+                },
+                "justifyRegistration": {
+                  "description": "Submits a written justification for a key registration and submits verified keys for review. Required when the key is in the OWNERSHIP_VERIFIED state and `registrationJustificationRequired` is true.",
+                  "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages/{androidPackagesId}/keys/{keysId}:justifyAndroidPackageKeyRegistration",
+                  "httpMethod": "POST",
+                  "id": "androiddeveloperconsole.developerAccounts.androidPackages.keys.justifyRegistration",
+                  "parameterOrder": ["developerAccount", "androidPackage", "certificateFingerprintSha256"],
+                  "parameters": {
+                    "androidPackage": {
+                      "description": "The Android package name, for example `com.example.myapp`.",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "certificateFingerprintSha256": {
+                      "description": "The app signing certificate SHA-256 fingerprint: 64 hexadecimal characters, with or without colons; colons are normalized away. The identifier is lowercase hexadecimal without colons.",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "developerAccount": {
+                      "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    }
+                  },
+                  "path": "v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/keys/{certificateFingerprintSha256}:justifyAndroidPackageKeyRegistration",
+                  "request": {"$ref": "JustifyAndroidPackageKeyRegistrationRequest"},
+                  "response": {"$ref": "AndroidPackageKey"},
+                  "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+                },
+                "list": {
+                  "description": "Lists the app signing keys registered or being registered under a package name.",
+                  "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages/{androidPackagesId}/keys",
+                  "httpMethod": "GET",
+                  "id": "androiddeveloperconsole.developerAccounts.androidPackages.keys.list",
+                  "parameterOrder": ["developerAccount", "androidPackage"],
+                  "parameters": {
+                    "androidPackage": {
+                      "description": "The Android package name, for example `com.example.myapp`.",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "developerAccount": {
+                      "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "pageSize": {
+                      "description": "The maximum number of keys to return. The service may return fewer than this value. The maximum is 1000.",
+                      "format": "int32",
+                      "location": "query",
+                      "type": "integer"
+                    },
+                    "pageToken": {
+                      "description": "A page token, received from a previous `list` call. Provide this to retrieve the subsequent page.",
+                      "location": "query",
+                      "type": "string"
+                    }
+                  },
+                  "path": "v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/keys",
+                  "response": {"$ref": "ListAndroidPackageKeysResponse"},
+                  "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"]
+                },
+                "verify": {
+                  "description": "Uploads a signed APK that contains the `verificationToken` of a key in the DRAFT state inside `assets/adi-registration.properties` to prove possession of the private signing key and submit the key for review. The APK must be signed with the app signing key being verified and match the package name.",
+                  "flatPath": "v1/developerAccounts/{developerAccountsId}/androidPackages/{androidPackagesId}/keys/{keysId}:verify",
+                  "httpMethod": "POST",
+                  "id": "androiddeveloperconsole.developerAccounts.androidPackages.keys.verify",
+                  "mediaUpload": {
+                    "accept": ["application/octet-stream", "application/vnd.android.package-archive"],
+                    "protocols": {
+                      "resumable": {
+                        "multipart": true,
+                        "path": "/upload/v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/keys/{certificateFingerprintSha256}:verify"
+                      },
+                      "simple": {
+                        "multipart": true,
+                        "path": "/upload/v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/keys/{certificateFingerprintSha256}:verify"
+                      }
+                    }
+                  },
+                  "parameterOrder": ["developerAccount", "androidPackage", "certificateFingerprintSha256"],
+                  "parameters": {
+                    "androidPackage": {
+                      "description": "The Android package name, for example `com.example.myapp`.",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "certificateFingerprintSha256": {
+                      "description": "The app signing certificate SHA-256 fingerprint: 64 hexadecimal characters, with or without colons; colons are normalized away. The identifier is lowercase hexadecimal without colons.",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    },
+                    "developerAccount": {
+                      "description": "Identifier: the developer account resource name (`developerAccounts/{developer_account}`).",
+                      "location": "path",
+                      "required": true,
+                      "type": "string"
+                    }
+                  },
+                  "path": "v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/keys/{certificateFingerprintSha256}:verify",
+                  "request": {"$ref": "AndroidPackageKey"},
+                  "response": {"$ref": "AndroidPackageKey"},
+                  "scopes": ["https://www.googleapis.com/auth/androiddeveloperconsole"],
+                  "supportsMediaUpload": true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "revision": "20251201",
+  "rootUrl": "https://androiddeveloperconsole.googleapis.com/",
+  "schemas": {
+    "AndroidPackage": {
+      "description": "An Android package name registered or being registered under a developer account for Android developer verification.",
+      "id": "AndroidPackage",
+      "properties": {
+        "name": {
+          "description": "Output only. Identifier. Resource name in the format `developerAccounts/{developer_account}/androidPackages/{android_package}`, where `{android_package}` is the Android package name. Must be omitted or empty when creating a package.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "packageName": {
+          "description": "Output only. The Android package name, for example `com.example.myapp`.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "registeredAppStore": {
+          "description": "Output only. Whether this package name is currently active as a registered app store.",
+          "readOnly": true,
+          "type": "boolean"
+        },
+        "state": {
+          "description": "Output only. The current registration lifecycle state of the package name.",
+          "enum": ["DRAFT", "IN_REVIEW", "REGISTERED", "PENDING_TRANSFER"],
+          "enumDescriptions": [
+            "The package resource has been created, and app signing key registration or ownership verification is still in progress.",
+            "The registration and any required key justification are under review by Google.",
+            "The package name is actively registered to this developer account.",
+            "The package name is awaiting completion of an ownership transfer to another developer account."
+          ],
+          "readOnly": true,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "AndroidPackageKey": {
+      "description": "A public app signing certificate fingerprint registered under a package name, with its ownership verification and registration review state.",
+      "id": "AndroidPackageKey",
+      "properties": {
+        "certificateFingerprintSha256": {
+          "description": "Required. Immutable. The SHA-256 hash of the app signing certificate. Accepts plain 64-character hexadecimal or colon-separated hexadecimal; the stored identifier is lowercase hexadecimal without colons.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Output only. Identifier. Resource name in the format `developerAccounts/{developer_account}/androidPackages/{android_package}/keys/{key}`, where `{key}` is the normalized certificate fingerprint. Must be omitted or empty when creating a key.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "registrationJustificationRequired": {
+          "description": "Output only. When true and the key is in the OWNERSHIP_VERIFIED state, a written justification must be submitted before the registration review starts.",
+          "readOnly": true,
+          "type": "boolean"
+        },
+        "state": {
+          "description": "Output only. The current verification and registration lifecycle state of the key.",
+          "enum": ["DRAFT", "OWNERSHIP_VERIFIED", "IN_REVIEW", "REGISTERED", "PENDING_TRANSFER"],
+          "enumDescriptions": [
+            "The key resource has been created; proof of private key possession with a signed APK upload is still required.",
+            "Private key ownership has been verified with a signed APK upload; a justification may still be required.",
+            "The key registration is under review by Google.",
+            "The app signing key is actively registered to this package name.",
+            "The app signing key registration is awaiting completion of a transfer."
+          ],
+          "readOnly": true,
+          "type": "string"
+        },
+        "verificationToken": {
+          "description": "Output only. A unique challenge token generated by Google, present when the key is in the DRAFT state. Embed it into `assets/adi-registration.properties` of a signed APK and upload that APK to verify the key ownership.",
+          "readOnly": true,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "AndroidPackageRegistrationPolicy": {
+      "description": "The registration policy of a package name: the signing keys Google has historically observed for it and whether registering a key requires a justification.",
+      "id": "AndroidPackageRegistrationPolicy",
+      "properties": {
+        "keySelectionStrategy": {
+          "description": "The key selection policy for registering this package name.",
+          "enum": ["SELECT_KEY_FROM_LIST", "USE_ANY_KEY"],
+          "enumDescriptions": [
+            "The caller must register one of the historical keys listed in knownKeys.",
+            "In addition to any keys in knownKeys, the caller can register any valid app signing key not previously observed in the Android ecosystem."
+          ],
+          "readOnly": true,
+          "type": "string"
+        },
+        "knownKeys": {
+          "description": "The historical app signing keys previously observed distributing apps with this package name, sorted lexicographically by certificate fingerprint.",
+          "items": {"$ref": "KnownKey"},
+          "readOnly": true,
+          "type": "array"
+        },
+        "name": {
+          "description": "Output only. Identifier. Resource name of the registration policy.",
+          "readOnly": true,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "DeveloperAccount": {
+      "description": "An account in the Android Developer Console associated with a developer identity.",
+      "id": "DeveloperAccount",
+      "properties": {
+        "displayName": {
+          "description": "Output only. The human-readable name associated with the account: the individual name or the organization name.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "name": {
+          "description": "Output only. Identifier. Resource name in the format `developerAccounts/{developer_account}`.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "verificationState": {
+          "description": "Output only. The developer identity verification status.",
+          "enum": ["VERIFIED", "NOT_VERIFIED"],
+          "enumDescriptions": [
+            "The developer identity verification is complete; the account can register package names and app signing keys.",
+            "The developer identity verification has not been completed in the Android Developer Console."
+          ],
+          "readOnly": true,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "JustifyAndroidPackageKeyRegistrationRequest": {
+      "description": "Request to submit a justification for a key registration.",
+      "id": "JustifyAndroidPackageKeyRegistrationRequest",
+      "properties": {
+        "justification": {
+          "description": "Required. The written justification for registering this key, for example how the key was used before.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "KnownKey": {
+      "description": "A historical app signing key Google has observed for a package name.",
+      "id": "KnownKey",
+      "properties": {
+        "certificateFingerprintSha256": {
+          "description": "Output only. The normalized 64-character lowercase hexadecimal SHA-256 fingerprint of the signing certificate, without colons.",
+          "readOnly": true,
+          "type": "string"
+        },
+        "justificationRequirement": {
+          "description": "Output only. Whether registering this key requires submitting a justification.",
+          "enum": ["REQUIRED", "NOT_REQUIRED"],
+          "enumDescriptions": [
+            "Registering this key requires a justification after the ownership verification, unless the key was already verified for another package name under the same developer account.",
+            "Registering this key does not require a justification."
+          ],
+          "readOnly": true,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ListAndroidPackageKeysResponse": {
+      "description": "Response listing the app signing keys of a package name.",
+      "id": "ListAndroidPackageKeysResponse",
+      "properties": {
+        "androidPackageKeys": {
+          "description": "The app signing keys of the package name.",
+          "items": {"$ref": "AndroidPackageKey"},
+          "type": "array"
+        },
+        "nextPageToken": {
+          "description": "A token to retrieve the next page of results. Empty when there are no more results.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ListAndroidPackagesResponse": {
+      "description": "Response listing the Android package names of a developer account.",
+      "id": "ListAndroidPackagesResponse",
+      "properties": {
+        "androidPackages": {
+          "description": "The package names of the developer account.",
+          "items": {"$ref": "AndroidPackage"},
+          "type": "array"
+        },
+        "nextPageToken": {
+          "description": "A token to retrieve the next page of results. Empty when there are no more results.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ListDeveloperAccountsResponse": {
+      "description": "Response listing the developer accounts of the authenticated Google account. The list is not paginated.",
+      "id": "ListDeveloperAccountsResponse",
+      "properties": {
+        "developerAccounts": {
+          "description": "The developer accounts accessible to the authenticated Google account.",
+          "items": {"$ref": "DeveloperAccount"},
+          "type": "array"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "servicePath": "",
+  "title": "Android Developer Console API",
+  "version": "v1"
+}

@@ -8,7 +8,8 @@
     python3 -I crates/play-console-api/spec/update_spec.py --from-dir DIR
 
 Скрипт:
-1. берёт список сервисов из `spec/overlay.toml` (секция `[[apis]]`: slug, версия, файл);
+1. берёт список сервисов из `spec/overlay.toml` (секция `[[apis]]`: slug, версия, файл;
+   `manual = true` — ручной снимок, он пропускается без сети);
 2. скачивает документы `https://<service>.googleapis.com/$discovery/rest?version=<v>`
    (с повторами и таймаутом; или читает `DIR/<файл снимка>` с `--from-dir`) и проверяет
    `name` и `version`;
@@ -134,6 +135,8 @@ def parse_overlay_subset(raw: str) -> tuple[list[dict], dict[str, str]]:
         key, value = key_value.groups()
         if section == "apis" and apis and value.startswith('"'):
             apis[-1][key] = json.loads(value)
+        elif section == "apis" and apis and value in ("true", "false"):
+            apis[-1][key] = value == "true"
         elif section == "toolsets" and key == "slug" and value.startswith('"'):
             slug = json.loads(value)
         elif section == "toolsets" and key == "resources":
@@ -515,6 +518,14 @@ def main() -> int:
     api_changed: list[str] = []
     for api in apis:
         snapshot = SPEC_DIR / api["file"]
+        # Ручной снимок (`manual = true` в [[apis]]): Google не отдаёт discovery-документ,
+        # файл составлен по справочнику API и меняется только руками.
+        if api.get("manual"):
+            print(
+                f"{api['slug']} {api['version']}: ручной снимок, пропущен "
+                "(не скачивается и не перезаписывается)"
+            )
+            continue
         try:
             raw = fetch(api, args.from_dir)
         except FetchError as err:

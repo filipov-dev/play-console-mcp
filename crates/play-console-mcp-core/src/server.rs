@@ -919,6 +919,23 @@ pub fn server_instructions(
          says which operation."
             .to_owned()
     };
+    // Android Developer Console принимает только вход пользователя: предупредить агента,
+    // пока набор включён с учётными данными, которые Google там отклоняет.
+    let verification = if registry.toolset_enabled(crate::toolsets::DEV_VERIFICATION_TOOLSET) {
+        "\n- Android developer verification (toolset `dev-verification`, Android Developer \
+         Console): registers package names and app signing keys for apps distributed outside \
+         Google Play. The API accepts only the user's own Google account sign-in (an OAuth \
+         client); service account and gcloud tokens are rejected by Google, and the tools \
+         return the sign-in hint. Developer identity verification (KYC) is done in the \
+         Android Developer Console UI once and cannot be done through the API: check it with \
+         `list_developer_accounts` (`verificationState`). Registering a package name or a \
+         key, proving key ownership with a signed snippet APK \
+         (`verify_android_package_key_ownership`) and submitting a justification go to \
+         Google review and cannot be undone through the API: confirm with the user first."
+            .to_owned()
+    } else {
+        String::new()
+    };
     format!(
         "Google Play Console MCP server ({level} access). Every operation tool calls one Google \
          Play API operation (Google Play Android Developer API, Play Developer Reporting API, \
@@ -949,6 +966,7 @@ pub fn server_instructions(
          names look like `projects/1234567890/apps/1:1234567890:android:0a1b2c3d4e5f67890`. \
          `firebase_release_upload` uploads an APK or AAB and creates the release; \
          distributing it emails the testers, so it needs the destructive level.\n\
+         {verification}\n\
          - Finding operations: `api_search` searches all Google Play API operations by words \
          in English or Russian (names, summaries, paths), including tools not enabled here and \
          operations without a tool, and tells which toolset or setting enables them. Use it \

@@ -10,7 +10,7 @@ use play_console_api::spec::{
 use serde_json::{Value, json};
 
 /// Наборы инструментов — ровно эти, в этом порядке.
-const TOOLSETS: [&str; 14] = [
+const TOOLSETS: [&str; 15] = [
     "apps",
     "releases",
     "listing",
@@ -25,15 +25,17 @@ const TOOLSETS: [&str; 14] = [
     "games",
     "app-stores",
     "firebase-distribution",
+    "dev-verification",
 ];
 
-const SNAPSHOTS: [&str; 6] = [
+const SNAPSHOTS: [&str; 7] = [
     "androidpublisher.v3.json",
     "playdeveloperreporting.v1beta1.json",
     "gamesConfiguration.v1configuration.json",
     "gamesManagement.v1management.json",
     "playcustomapp.v1.json",
     "firebaseappdistribution.v1.json",
+    "androiddeveloperconsole.v1.json",
 ];
 
 /// Методы снимков по `id`.
@@ -94,7 +96,8 @@ fn apis_match_snapshots() {
             "gamesConfiguration",
             "gamesManagement",
             "playcustomapp",
-            "firebaseappdistribution"
+            "firebaseappdistribution",
+            "androiddeveloperconsole"
         ]
     );
     let publisher = find_api("androidpublisher").expect("androidpublisher");
@@ -112,6 +115,11 @@ fn apis_match_snapshots() {
         find_api("firebaseappdistribution").map(|api| api.root_url),
         Some("https://firebaseappdistribution.googleapis.com/")
     );
+    // Ручной снимок: Google не отдаёт discovery-документ без ключа.
+    assert_eq!(
+        find_api("androiddeveloperconsole").map(|api| api.root_url),
+        Some("https://androiddeveloperconsole.googleapis.com/")
+    );
 }
 
 #[test]
@@ -119,7 +127,7 @@ fn every_spec_method_is_kept_or_excluded() {
     let methods = spec_methods();
     assert_eq!(
         methods.len(),
-        145 + 25 + 10 + 18 + 1 + 26,
+        145 + 25 + 10 + 18 + 1 + 26 + 11,
         "число методов снимков"
     );
     assert_eq!(
@@ -337,6 +345,40 @@ fn toolsets_match_overlay() {
             op.tool_name
         );
     }
+
+    // Android Developer Console — отдельный набор, не по умолчанию, только свой сервис
+    // и своя область OAuth.
+    let verification = find_toolset("dev-verification").expect("набор dev-verification");
+    assert!(!verification.default_enabled);
+    assert_eq!(
+        operations()
+            .iter()
+            .filter(|op| op.toolset == verification.slug)
+            .count(),
+        11
+    );
+    for op in operations()
+        .iter()
+        .filter(|op| op.toolset == verification.slug)
+    {
+        assert_eq!(op.api, "androiddeveloperconsole", "{}", op.tool_name);
+        assert!(!op.in_edit, "{}", op.tool_name);
+        assert_eq!(
+            op.scopes,
+            ["https://www.googleapis.com/auth/androiddeveloperconsole"],
+            "{}",
+            op.tool_name
+        );
+    }
+    assert_eq!(
+        by_id("androiddeveloperconsole.developerAccounts.androidPackages.keys.verify")
+            .media_upload
+            .map(|upload| upload.simple_path),
+        Some(
+            "/upload/v1/developerAccounts/{developerAccount}/androidPackages/{androidPackage}/\
+             keys/{certificateFingerprintSha256}:verify"
+        )
+    );
 }
 
 #[test]
@@ -377,6 +419,36 @@ fn access_levels() {
         ),
         ("androidpublisher.users.create", AccessLevel::Destructive),
         ("androidpublisher.grants.patch", AccessLevel::Destructive),
+        // Android Developer Console: регистрации не удаляются через API и идут
+        // на проверку Google — все изменения destructive, чтение read.
+        (
+            "androiddeveloperconsole.developerAccounts.get",
+            AccessLevel::Read,
+        ),
+        (
+            "androiddeveloperconsole.developerAccounts.list",
+            AccessLevel::Read,
+        ),
+        (
+            "androiddeveloperconsole.developerAccounts.androidPackages.getRegistrationPolicy",
+            AccessLevel::Read,
+        ),
+        (
+            "androiddeveloperconsole.developerAccounts.androidPackages.create",
+            AccessLevel::Destructive,
+        ),
+        (
+            "androiddeveloperconsole.developerAccounts.androidPackages.keys.create",
+            AccessLevel::Destructive,
+        ),
+        (
+            "androiddeveloperconsole.developerAccounts.androidPackages.keys.verify",
+            AccessLevel::Destructive,
+        ),
+        (
+            "androiddeveloperconsole.developerAccounts.androidPackages.keys.justifyRegistration",
+            AccessLevel::Destructive,
+        ),
         (
             "androidpublisher.apprecovery.deploy",
             AccessLevel::Destructive,

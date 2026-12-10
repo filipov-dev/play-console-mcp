@@ -1307,6 +1307,10 @@ fn report(
         "excluded_total": excluded.len(),
         "by_access": by_access,
         "toolsets": toolsets,
+        "apis": overlay.apis.iter().map(|api| json!({
+            "slug": api.slug,
+            "manual": api.manual,
+        })).collect::<Vec<_>>(),
         "schema_bytes_total": total_schema,
         "largest_schemas": sizes.iter().take(20).map(|(size, name)| json!([name, size])).collect::<Vec<_>>(),
         "tools": tools,

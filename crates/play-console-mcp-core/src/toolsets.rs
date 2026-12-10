@@ -15,6 +15,12 @@ use play_console_api::spec::{find_toolset, operations, toolsets};
 /// Имя, которое включает все наборы.
 pub const ALL_TOOLSETS: &str = "all";
 
+/// Набор Android Developer Console (проверка разработчика для приложений вне Play).
+/// Единственный набор, который работает только со входом через OAuth-клиент
+/// пользователя: токены сервисного аккаунта Google отклоняет
+/// (`play_console_api::oauth::USER_OAUTH_ONLY`).
+pub const DEV_VERIFICATION_TOOLSET: &str = "dev-verification";
+
 /// Набор инструментов: slug, описание и число операций в спецификации.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toolset {

@@ -514,6 +514,42 @@ impl ServerReport {
     }
 }
 
+/// Состояние набора `dev-verification` для `auth status`: включён ли он и хватает ли
+/// учётных данных профиля. `None` — набор не включён, строка не выводится.
+fn dev_verification_state(
+    settings: &ProfileSettings,
+    credentials: Option<&Credentials>,
+    profile: &str,
+) -> Option<String> {
+    let selected = play_console_mcp_core::toolsets::normalize_toolsets(&settings.toolsets).ok()?;
+    if !selected
+        .iter()
+        .any(|slug| slug == play_console_mcp_core::toolsets::DEV_VERIFICATION_TOOLSET)
+    {
+        return None;
+    }
+    const SCOPE: &str = play_console_api::oauth::SCOPE_ANDROID_DEVELOPER_CONSOLE;
+    Some(match credentials {
+        Some(Credentials::OAuth(credential)) => {
+            if credential.missing_scopes(&[SCOPE]).is_empty() {
+                "ok".to_owned()
+            } else {
+                format!(
+                    "the Google sign-in does not include the scope {SCOPE}: sign in again with \
+                     `play-console-mcp auth login --profile {profile} --oauth-client \
+                     <client_secret.json> --oauth-scope {SCOPE}`"
+                )
+            }
+        }
+        Some(_) => format!(
+            "needs a user OAuth sign-in (Google rejects service account and gcloud tokens \
+             there): play-console-mcp auth login --profile {profile} --oauth-client \
+             <client_secret.json> --oauth-scope {SCOPE}"
+        ),
+        None => "no sign-in in the keychain".to_owned(),
+    })
+}
+
 pub async fn status<V: KeyVerifier>(
     store: &dyn KeyStore,
     repo: &ProfileRepo,
@@ -653,6 +689,7 @@ pub async fn status<V: KeyVerifier>(
             "check": {"status": check_state, "detail": check_detail},
             "packages": settings.packages,
             "reports_bucket": settings.reports_bucket,
+            "dev_verification": dev_verification_state(&settings, credentials.as_ref(), profile),
             "server": server.json,
             "profiles_file": repo.path().display().to_string(),
             "problems": problems,
@@ -699,6 +736,9 @@ pub async fn status<V: KeyVerifier>(
             "Reports bucket:  {}",
             settings.reports_bucket.as_deref().unwrap_or("-")
         ));
+        if let Some(state) = dev_verification_state(&settings, credentials.as_ref(), profile) {
+            ui.say(&format!("Dev-verification: {state}"));
+        }
         if saved.is_none() {
             ui.say("Settings:        none (read-only defaults)");
         }

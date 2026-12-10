@@ -54,6 +54,11 @@ pub const SCOPE_DEVSTORAGE_READ_ONLY: &str = "https://www.googleapis.com/auth/de
 /// Google Cloud целиком: Firebase App Distribution API других областей не принимает.
 pub const SCOPE_CLOUD_PLATFORM: &str = "https://www.googleapis.com/auth/cloud-platform";
 
+/// Регистрация package names и ключей подписи в Android Developer Console (проверка
+/// разработчика Android для приложений вне Play).
+pub const SCOPE_ANDROID_DEVELOPER_CONSOLE: &str =
+    "https://www.googleapis.com/auth/androiddeveloperconsole";
+
 /// Области, с которыми выпускается общий токен сервера: API Google Play и облачное
 /// хранилище отчётов.
 pub const SCOPES: &[&str] = &[
@@ -67,10 +72,21 @@ pub const SCOPES: &[&str] = &[
 /// токены выпускает отдельный источник
 /// ([`crate::executor::ClientConfig::service_tokens`]), поэтому токены API Google Play
 /// широкой области `cloud-platform` не получают.
-pub const SERVICE_SCOPES: &[(&str, &[&str])] = &[(
-    crate::executor::FIREBASE_APP_DISTRIBUTION,
-    &[SCOPE_CLOUD_PLATFORM],
-)];
+pub const SERVICE_SCOPES: &[(&str, &[&str])] = &[
+    (
+        crate::executor::FIREBASE_APP_DISTRIBUTION,
+        &[SCOPE_CLOUD_PLATFORM],
+    ),
+    (
+        crate::executor::ANDROID_DEVELOPER_CONSOLE,
+        &[SCOPE_ANDROID_DEVELOPER_CONSOLE],
+    ),
+];
+
+/// Сервисы, которые принимают только токен входа через OAuth-клиент пользователя: токены
+/// сервисного аккаунта и gcloud impersonation Google отклоняет, поэтому источник для них
+/// не строится вовсе (см. `credentials::service_token_sources`).
+pub const USER_OAUTH_ONLY: &[&str] = &[crate::executor::ANDROID_DEVELOPER_CONSOLE];
 
 /// `grant_type` обмена JWT на токен (RFC 7523).
 pub const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";

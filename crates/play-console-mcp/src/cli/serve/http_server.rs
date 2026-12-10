@@ -70,7 +70,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Setup, api_level, init_logging, key_file, server_options, toolsets, transfer_timeout};
 use crate::clients::EXE_STEM;
-use crate::credentials::{Credentials, service_token_sources, token_source};
+use crate::credentials::{
+    Credentials, service_token_sources, token_source, warn_toolset_credentials,
+};
 use crate::profiles::{
     DEFAULT_PROFILE, ProfileRepo, ProfileSettings, load_credentials, validate_profile_name,
 };
@@ -256,6 +258,8 @@ impl HttpSetup {
         // Сервисы со своими областями (Firebase App Distribution — cloud-platform): свой
         // источник по учётным данным сервера.
         if let Some(credentials) = &credentials {
+            let selected = toolsets(&file.config.toolsets).ok().flatten();
+            warn_toolset_credentials(selected.as_deref(), credentials);
             config.service_tokens = service_token_sources(credentials);
         }
         config.timeout = Duration::from_secs(file.config.limits.timeout_secs());

@@ -36,6 +36,10 @@ pub struct Api {
     pub version: String,
     /// Имя файла снимка в `spec/`.
     pub file: String,
+    /// Снимок составлен вручную (Google не отдаёт discovery-документ без ключа):
+    /// `update_spec.py` его не скачивает и не перезаписывает, SHA-256 рядом обязателен.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Debug, Deserialize)]

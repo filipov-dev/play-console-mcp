@@ -42,7 +42,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::cli::{jq_worker, tools};
 use crate::clients::EXE_STEM;
-use crate::credentials::{service_token_sources, token_source};
+use crate::credentials::{service_token_sources, token_source, warn_toolset_credentials};
 use crate::profiles::{
     DEFAULT_PROFILE, PROFILE_ENV, ProfileRepo, ProfileSettings, load_credentials,
 };
@@ -345,6 +345,8 @@ impl Setup {
             .with_context(|| settings_error(name))?;
         let credentials = load_credentials(profile, store, name)
             .with_context(|| format!("cannot load profile `{name}`"))?;
+        let selected = toolsets(&saved.toolsets).ok().flatten();
+        warn_toolset_credentials(selected.as_deref(), &credentials);
         // Учётные данные уходят в источник токенов; токен выпускается при первом запросе.
         let tokens = token_source(&credentials, SCOPES)
             .map_err(|err| anyhow!("cannot use the credentials of the profile: {err}"))?;
